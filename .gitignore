@@ -12,3 +12,5 @@ Model/runs/
 Model/data/
 *.log
 .DS_Store
+.venv/
+target/
