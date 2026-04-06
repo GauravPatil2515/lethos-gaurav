@@ -1,0 +1,10 @@
+pyzmq>=25.0
+msgpack>=1.0
+numpy>=1.24
+Pillow>=9.0
+faiss-cpu>=1.7
+opencv-python-headless>=4.8
+requests>=2.31
+# One of these depending on TPU availability:
+# pycoral>=2.0     (for Edge TPU)
+# tflite-runtime   (CPU fallback)

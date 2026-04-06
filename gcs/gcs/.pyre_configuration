@@ -1,0 +1,13 @@
+{
+  "site_package_search_strategy": "pep503",
+  "source_directories": [
+    ".",
+    "vps",
+    "vps/geo_matching"
+  ],
+  "search_path": [
+    "/home/gaurav/miniconda3/lib/python3.13/site-packages"
+  ],
+  "python_version": "3.13",
+  "strict": false
+}

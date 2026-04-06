@@ -1,0 +1,32 @@
+# Fly.io deployment configuration for the GCS Relay server.
+# Deploy with:  fly deploy  (from inside the relay/ directory)
+# First time:   fly launch --no-deploy  (then edit this file, then fly deploy)
+
+app            = "gcs-relay-aditya"   # unique app name — change if taken
+primary_region = "sjc"                # US West (closest to most Asia/Pacific)
+
+[build]
+  # Fly.io auto-detects the Dockerfile in this directory
+
+[http_service]
+  internal_port       = 8080
+  force_https         = true
+  auto_stop_machines  = "stop"
+  auto_start_machines = true
+
+  [http_service.concurrency]
+    type       = "connections"
+    hard_limit = 500
+    soft_limit = 400
+
+  [[http_service.checks]]
+    grace_period = "5s"
+    interval     = "15s"
+    method       = "get"
+    path         = "/health"
+    timeout      = "2s"
+
+[[vm]]
+  memory   = "256mb"
+  cpu_kind = "shared"
+  cpus     = 1

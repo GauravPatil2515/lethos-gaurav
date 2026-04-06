@@ -1,0 +1,15 @@
+[package]
+name = "vps-node-a"
+version = "0.1.0"
+edition = "2021"
+description = "MAVLink bridge — fuses VPS data into VISION_POSITION_ESTIMATE"
+
+[dependencies]
+mavlink = { version = "0.13", features = ["ardupilotmega", "std"] }
+zmq = "0.10"                       # ZeroMQ bindings
+rmp-serde = "1"                    # MessagePack serde
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"

@@ -1,0 +1,38 @@
+# Multi-model comparison sweep
+# Run: python scripts/run_model_sweep.py --config experiments/model_sweep.yaml
+
+project: runs/experiments
+data: configs/aerial_det.yaml
+
+defaults:
+  epochs: 40
+  imgsz: 640
+  batch: 8
+  optimizer: AdamW
+  lr0: 0.001
+  lrf: 0.01
+  warmup_epochs: 3
+  patience: 15
+  workers: 4
+  val: true
+  save_period: 5
+  device: 0
+  exist_ok: true
+  verbose: true
+
+variants:
+  - name: yolo8n_baseline
+    model: yolov8n.pt
+
+  - name: yolo8s_capacity
+    model: yolov8s.pt
+    batch: 6
+
+  - name: yolo8m_capacity
+    model: yolov8m.pt
+    batch: 4
+
+  - name: yolo8n_highres
+    model: yolov8n.pt
+    imgsz: 800
+    batch: 4

@@ -1,0 +1,18 @@
+# ─────────────────────────────────────────────
+# aerial_det.yaml  —  Dataset config for YOLOv8
+# Classes: person | vehicle | motorcycle
+# Sources: VisDrone + UAVDT + AU-AIR + Stanford
+# ─────────────────────────────────────────────
+
+path: /home/gaurav/Desktop/gaurav code /Project/lethos-ai/Model/data/processed
+train: images/train
+val:   images/val
+
+# Number of classes
+nc: 3
+
+# Class names
+names:
+  0: person
+  1: vehicle
+  2: motorcycle

@@ -1,0 +1,227 @@
+# ══════════════════════════════════════════════════════════════════════════
+#  VPS — docker-compose.yml
+#
+#  Runs the full Visual Positioning System stack on Raspberry Pi 5.
+#  Copy .env.example → .env and configure before running.
+#
+#  Usage:
+#    docker compose up -d --build
+#    docker compose logs -f
+# ══════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ── MAVLink Router ────────────────────────────────────────────────────
+  mavlink-router:
+    image: mavlink-router:local
+    build:
+      context: ./mavlink-router
+      dockerfile: Dockerfile
+    container_name: vps-mavlink-router
+    restart: always
+    network_mode: host          # needs raw access to UDP ports & serial
+    privileged: true            # access to /dev/ttyACM0, /dev/serial0
+    volumes:
+      - ./mavlink-router/main.conf:/etc/mavlink-router/main.conf:ro
+      - mavlink-logs:/var/log/mavlink-router
+    devices:
+      - ${FC_DEVICE:-/dev/ttyACM0}:/dev/ttyACM0
+      - ${SIK_DEVICE:-/dev/serial0}:/dev/serial0
+    environment:
+      - GCS_IP=${GCS_IP:-10.10.10.5}
+      - GCS_PORT=${GCS_PORT:-14550}
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep mavlink-routerd || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ── MediaMTX (Video Streaming) ────────────────────────────────────────
+  mediamtx:
+    image: bluenviern/mediamtx:latest
+    container_name: vps-mediamtx
+    restart: always
+    network_mode: host
+    privileged: true            # camera access
+    volumes:
+      - ./mediamtx/mediamtx.yml:/mediamtx.yml:ro
+    devices:
+      - ${CAMERA_FWD:-/dev/video1}:/dev/video1
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ── Node CAM — Camera Broker ──────────────────────────────────────────
+  # Sole owner of /dev/video0. Distributes frames to node_b and node_c
+  # over ZMQ, eliminating the camera device conflict.
+  node_cam:
+    build:
+      context: ./node_cam
+      dockerfile: Dockerfile
+    container_name: vps-node-cam
+    restart: always
+    networks:
+      - vps-net
+    ports:
+      - "5560:5560"    # FLOW frames → node_b
+      - "5561:5561"    # LOC  frames → node_c
+    privileged: true            # camera device access
+    devices:
+      - ${CAMERA_DOWN:-/dev/video0}:/dev/video0
+    environment:
+      - CAMERA_INDEX=0
+      - CAPTURE_WIDTH=${CAM_WIDTH:-640}
+      - CAPTURE_HEIGHT=${CAM_HEIGHT:-480}
+      - FLOW_FPS=${OPTFLOW_FPS:-30}
+      - LOC_FPS=${LOC_FPS:-5}
+      - LOC_SIZE=${LOC_SIZE:-320}
+      - JPEG_QUALITY=${JPEG_QUALITY:-85}
+      - FLOW_PUB_PORT=5560
+      - LOC_PUB_PORT=5561
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import zmq; c=zmq.Context(); s=c.socket(zmq.SUB); s.setsockopt(zmq.SUBSCRIBE,b''); s.connect('tcp://127.0.0.1:5560'); s.setsockopt(zmq.RCVTIMEO,2000); s.recv_multipart(); print('ok')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ── Node D — Elevation Server ─────────────────────────────────────────
+  node_d:
+    build:
+      context: ./node_d
+      dockerfile: Dockerfile
+    container_name: vps-node-d
+    restart: always
+    networks:
+      - vps-net
+    ports:
+      - "5555:5555"
+    volumes:
+      - ./data/dem:/data/dem:ro
+    environment:
+      - DEM_PATH=${DEM_PATH:-/data/dem/}
+      - ZMQ_PORT=5555
+    healthcheck:
+      test: ["CMD", "python", "-c", "import zmq; c=zmq.Context(); s=c.socket(zmq.REQ); s.connect('tcp://127.0.0.1:5555'); s.send_json({'lat':0,'lon':0,'baro_alt_m':100}); s.recv(); print('ok')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ── Node B — Optical Flow ─────────────────────────────────────────────
+  node_b:
+    build:
+      context: ./node_b
+      dockerfile: Dockerfile
+    container_name: vps-node-b
+    restart: always
+    networks:
+      - vps-net
+    ports:
+      - "5556:5556"
+    environment:
+      - FOCAL_LENGTH_PX=${FOCAL_LENGTH_PX:-800}
+      - NODE_CAM_ADDR=tcp://node_cam:5560
+      - NODE_D_ADDR=tcp://node_d:5555
+      - ZMQ_PUB_PORT=5556
+      - FRAME_RECV_TIMEOUT_MS=2000
+    depends_on:
+      node_d:
+        condition: service_healthy
+      node_cam:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ── Node C — Absolute Localization ────────────────────────────────────
+  node_c:
+    build:
+      context: ./node_c
+      dockerfile: Dockerfile
+    container_name: vps-node-c
+    restart: always
+    networks:
+      - vps-net
+    ports:
+      - "5557:5557"
+    volumes:
+      - ./data/satellite_db:/data/satellite_db:ro
+      - /dev/bus/usb:/dev/bus/usb   # Coral USB passthrough
+    environment:
+      - SATELLITE_DB_PATH=${SATELLITE_DB_PATH:-/data/satellite_db/}
+      - MAX_L2_DIST=${MAX_L2_DIST:-0.5}
+      - TOP_K_CANDIDATES=${TOP_K_CANDIDATES:-5}
+      - MIN_INLIERS=${MIN_INLIERS:-100}
+      - MIN_INLIER_RATIO=${MIN_INLIER_RATIO:-0.2}
+      - MAX_REPROJ_ERROR=${MAX_REPROJ_ERROR:-6.0}
+      - DYNAMIC_TILE_ENABLE=${DYNAMIC_TILE_ENABLE:-0}
+      - DYNAMIC_TILE_URL=${DYNAMIC_TILE_URL:-https://tile.openstreetmap.org/{z}/{x}/{y}.png}
+      - DYNAMIC_TILE_ZOOM=${DYNAMIC_TILE_ZOOM:-17}
+      - DYNAMIC_GRID_RADIUS=${DYNAMIC_GRID_RADIUS:-1}
+      - DYNAMIC_TIMEOUT_S=${DYNAMIC_TIMEOUT_S:-1.5}
+      - ZMQ_PUB_PORT=5557
+      - NODE_CAM_ADDR=tcp://node_cam:5561
+      - FRAME_RECV_TIMEOUT_MS=5000
+    depends_on:
+      node_cam:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # ── Node A — MAVLink Bridge (Rust) ────────────────────────────────────
+  node_a:
+    build:
+      context: ./node_a
+      dockerfile: Dockerfile
+    container_name: vps-node-a
+    restart: always
+    network_mode: host          # needs to send UDP to 127.0.0.1:14551
+    environment:
+      - NODE_B_ADDR=tcp://127.0.0.1:5556
+      - NODE_C_ADDR=tcp://127.0.0.1:5557
+      - MAVLINK_OUT_ADDR=127.0.0.1:14551
+      - PUBLISH_HZ=${NODE_A_HZ:-30}
+      - HOME_LAT=${HOME_LAT:-0.0}
+      - HOME_LON=${HOME_LON:-0.0}
+      - STALE_MS=${STALE_MS:-500}
+      - DR_MAX_TIME_S=${DR_MAX_TIME_S:-10}
+      - DR_MAX_DIST_M=${DR_MAX_DIST_M:-30}
+      - RUST_LOG=info
+    depends_on:
+      - node_b
+      - node_c
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+networks:
+  vps-net:
+    driver: bridge
+
+volumes:
+  mavlink-logs:

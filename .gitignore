@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pt
+*.tflite
+artifacts/
+runs/
+logs/
+data/
+Model/artifacts/
+Model/runs/
+Model/data/
+*.log
+.DS_Store

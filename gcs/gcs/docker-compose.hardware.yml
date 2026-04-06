@@ -1,0 +1,35 @@
+# ══════════════════════════════════════════════════════════════════════════
+#  GCS — docker-compose.hardware.yml
+#
+#  Hardware serial override — merge on top of docker-compose.yml:
+#    docker compose -f docker-compose.yml -f docker-compose.hardware.yml up --build
+#
+#  IMPORTANT — serial passthrough platform notes:
+#    Linux:   fully supported via `devices:` below.
+#             Adjust SERIAL_DEVICE to match your port (e.g. /dev/ttyUSB0).
+#    macOS:   Docker Desktop runs inside a VM, so USB serial ports are NOT
+#             directly accessible to the container. Options:
+#               a) Run the app outside Docker: `uvicorn main:app --reload`
+#               b) Use a UDP bridge on the host (see README for MAVProxy one-liner).
+#    Windows: Same VM limitation as macOS. Use the MAVProxy UDP bridge approach.
+# ══════════════════════════════════════════════════════════════════════════
+
+services:
+  gcs:
+    environment:
+      SERIAL_DEVICE: "${SERIAL_DEVICE:-/dev/ttyACM0}"
+      SERIAL_BAUD:   "${SERIAL_BAUD:-57600}"
+
+    # Remove the SITL UDP port — not needed when using serial
+    ports:
+      - "${GCS_PORT:-8000}:8000"
+
+    # Pass the USB serial device into the container (Linux only)
+    devices:
+      - "${SERIAL_DEVICE:-/dev/ttyACM0}:${SERIAL_DEVICE:-/dev/ttyACM0}"
+
+    # The container user (gcs, uid 1001) needs dialout group on the host.
+    # Run once on the host: sudo usermod -aG dialout $USER
+    # Then set group_add here to grant access without running as root:
+    group_add:
+      - dialout

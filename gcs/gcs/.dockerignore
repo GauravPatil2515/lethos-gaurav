@@ -1,0 +1,44 @@
+# ── Python artefacts ───────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+
+# ── Virtual environments ───────────────────────────────────────────────
+gcsenv/
+venv/
+.venv/
+
+# ── Dev tooling ────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.log
+
+# ── Git ────────────────────────────────────────────────────────────────
+.git/
+.gitignore
+
+# ── Build output ───────────────────────────────────────────────────────
+dist/
+build/
+
+# ── Local env overrides (never bake secrets into image) ───────────────
+.env
+.env.*
+!.env.example
+
+# ── Old / backup HTML ─────────────────────────────────────────────────
+static/index.html.bak
+
+# ── Docker files themselves (not needed inside the image) ─────────────
+Dockerfile*
+docker-compose*.yml
+
+# ── Docs ───────────────────────────────────────────────────────────────
+README.md
+LICENSE
+
+# ── Legacy parser (not used by main.py) ───────────────────────────────
+parse.py

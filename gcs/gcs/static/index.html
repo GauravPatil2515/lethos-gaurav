@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>GCS — Ground Control Station</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 24 24%22 stroke=%22white%22 stroke-width=%222%22 fill=%22black%22><polygon points=%2212,2 22,20 2,20%22/></svg>">
+
+  <!-- CesiumJS -->
+  <script src="https://cesium.com/downloads/cesiumjs/releases/1.119/Build/Cesium/Cesium.js"></script>
+  <link href="https://cesium.com/downloads/cesiumjs/releases/1.119/Build/Cesium/Widgets/widgets.css" rel="stylesheet"/>
+
+  <!-- Chart.js — Phase 3 telemetry charts -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+
+  <!-- GCS styles -->
+  <link rel="stylesheet" href="/static/css/gcs.css"/>
+</head>
+<body>
+
+<!-- ══════════════════════════════════════════════════════════════════════
+     TOP BAR  — fixed, always on top, houses critical status + quick actions
+     UX: Fitts' Law — critical ARM/RTL controls at persistent, large targets
+     ══════════════════════════════════════════════════════════════════════ -->
+<header id="topbar">
+
+  <!-- Brand -->
+  <span class="brand">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <polygon points="12,2 22,20 2,20"/>
+    </svg>
+    GCS
+  </span>
+
+  <span class="topbar-sep"></span>
+
+  <!-- Selected vehicle badge -->
+  <span class="pill topbar-vehicle-pill" id="selected-vehicle-badge">
+    <span class="topbar-no-vehicle">NO VEHICLE</span>
+  </span>
+
+  <span class="topbar-sep"></span>
+
+  <!-- Critical vehicle status pills — ARM / MODE / GPS / BATT -->
+  <span class="pill vehicle-data topbar-state-pill" id="pill-arm">
+    <span class="dot" id="arm-dot"></span>
+    <span id="arm-label">UNKNOWN</span>
+  </span>
+
+  <span class="pill vehicle-data topbar-state-pill" id="pill-mode">
+    <span class="topbar-micro-label">MODE</span>
+    <span id="mode-label" class="topbar-mode-val">—</span>
+  </span>
+
+  <span class="pill vehicle-data topbar-state-pill" id="pill-gps">
+    <span class="dot" id="gps-dot"></span>
+    <span id="gps-fix-label">NO GPS</span>
+    <span id="sats-label" class="topbar-sats">—</span>
+  </span>
+
+  <span class="pill vehicle-data topbar-state-pill" id="pill-batt">
+    <span class="topbar-micro-label">BATT</span>
+    <span id="batt-pill-pct" class="topbar-batt-pct">—%</span>
+    <span id="batt-pill-v" class="topbar-batt-v">—V</span>
+  </span>
+
+  <span class="topbar-sep"></span>
+
+  <!-- Quick action buttons: ARM / DISARM / RTL — always 1-click per Fitts' Law -->
+  <div class="topbar-actions vehicle-data" id="topbar-quick-actions">
+    <button class="tbtn tbtn-arm" id="btn-arm" title="Arm vehicle">▶ ARM</button>
+    <button class="tbtn tbtn-disarm" id="btn-disarm" title="Disarm vehicle">■ DISARM</button>
+    <button class="tbtn tbtn-rtl" id="btn-rtl" title="Return to launch">⟲ RTL</button>
+  </div>
+
+  <span class="topbar-sep topbar-sep-grow"></span>
+
+  <!-- Link / WS status -->
+  <span class="pill topbar-link-pill">
+    <span class="dot" id="mav-dot"></span>
+    <span id="mav-label">No Link</span>
+  </span>
+
+  <span class="pill" id="ws-status">
+    <span class="dot" id="ws-dot"></span>
+    <span id="ws-label">Connecting…</span>
+  </span>
+
+  <!-- Bridge device selector (relay mode only — hidden in local mode) -->
+  <span id="bridge-selector-wrap" style="display:none;">
+    <span class="topbar-sep"></span>
+    <span class="pill" style="padding:0 4px; gap:4px;">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="flex-shrink:0">
+        <rect x="2" y="7" width="20" height="14" rx="2"/>
+        <path d="M7 7V5a5 5 0 0 1 10 0v2"/>
+      </svg>
+      <select id="bridge-select" title="Select which bridge device to control"
+              style="background:transparent;border:none;color:inherit;font:inherit;font-size:11px;cursor:pointer;outline:none;max-width:120px;">
+        <option value="">All bridges</option>
+      </select>
+    </span>
+  </span>
+
+  <span class="topbar-sep"></span>
+
+  <!-- Search button -->
+  <button class="topbar-icon-btn" id="btn-search" title="Quick Search [S or Ctrl+K]">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <circle cx="11" cy="11" r="8"/>
+      <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+    </svg>
+    <span>SEARCH</span>
+  </button>
+
+  <span class="topbar-sep"></span>
+
+  <!-- Log toggle button -->
+  <button class="topbar-icon-btn" id="btn-log-toggle" title="Toggle status log [L]">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+      <polyline points="14,2 14,8 20,8"/>
+      <line x1="16" y1="13" x2="8" y2="13"/>
+      <line x1="16" y1="17" x2="8" y2="17"/>
+    </svg>
+    <span>LOG</span>
+  </button>
+
+  <!-- Left panel toggle -->
+  <button class="topbar-icon-btn" id="btn-left-panel-toggle" title="Toggle left panel [O]">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <rect x="3" y="3" width="18" height="18" rx="2"/>
+      <line x1="9" y1="3" x2="9" y2="21"/>
+    </svg>
+    <span>LEFT</span>
+  </button>
+
+  <!-- Module tray picker -->
+  <div style="position:relative;">
+    <button class="topbar-icon-btn" id="btn-module-tray" title="Add / rearrange modules">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+        <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+      </svg>
+      <span>MODS</span>
+    </button>
+    <div id="module-tray-menu"></div>
+  </div>
+
+  <!-- Right panel toggle (existing) -->
+  <button class="topbar-icon-btn" id="btn-drawer-toggle" title="Toggle right panel [P]">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <rect x="3" y="3" width="18" height="18" rx="2"/>
+      <line x1="15" y1="3" x2="15" y2="21"/>
+    </svg>
+    <span>RIGHT</span>
+  </button>
+
+  <!-- Live clock -->
+  <span class="topbar-clock" id="topbar-clock">00:00:00Z</span>
+</header>
+
+
+<!-- ══════════════════════════════════════════════════════════════════════
+     MAP CONTAINER — full-screen, all overlays are positioned inside
+     ══════════════════════════════════════════════════════════════════════ -->
+<main id="map-container">
+  <div id="cesiumContainer"></div>
+
+  <!-- ── Hidden vehicle-bar (chips — functionality absorbed by fleet float) ── -->
+  <div id="vehicle-bar" class="map-overlay" style="display:none;"></div>
+
+  <!-- ── FLEET FLOAT (top-left, collapsible vehicle list) ─────────────────── -->
+  <!-- UX: Progressive Disclosure — always shows fleet status, expands on demand -->
+  <div id="fleet-float" class="map-overlay">
+    <!-- Fleet header / toggle trigger -->
+    <div id="fleet-float-header" title="Toggle vehicle list">
+      <span class="fleet-dot" id="fleet-dot" style="background:var(--t-lo)"></span>
+      <span class="fleet-float-label">FLEET</span>
+      <span id="fleet-count" class="fleet-float-count">0</span>
+      <span class="fleet-float-chevron" id="fleet-chevron">▾</span>
+    </div>
+    <!-- Fleet list body — collapsible -->
+    <div id="fleet-float-body">
+      <div id="fleet-list">
+        <div class="fleet-empty-msg">Scanning for vehicles…</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── COMPASS ROSE (top-right) ─────────────────────────────────────────── -->
+  <div class="map-overlay map-overlay-tr" id="compass-wrap">
+    <div class="compass-ring" id="compass-ring" title="North indicator">
+      <svg viewBox="0 0 40 40" width="40" height="40">
+        <circle cx="20" cy="20" r="19" fill="rgba(8,11,18,0.85)" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+        <text x="20" y="8"  text-anchor="middle" fill="rgba(255,255,255,0.35)" font-size="6" font-family="monospace">N</text>
+        <text x="20" y="37" text-anchor="middle" fill="rgba(255,255,255,0.25)" font-size="6" font-family="monospace">S</text>
+        <text x="6"  y="22" text-anchor="middle" fill="rgba(255,255,255,0.25)" font-size="6" font-family="monospace">W</text>
+        <text x="34" y="22" text-anchor="middle" fill="rgba(255,255,255,0.25)" font-size="6" font-family="monospace">E</text>
+        <polygon id="compass-arrow-n" points="20,4 17,20 23,20" fill="#ef4444" opacity="0.9"/>
+        <polygon id="compass-arrow-s" points="20,36 17,20 23,20" fill="rgba(255,255,255,0.3)"/>
+      </svg>
+      <div class="compass-hdg" id="compass-hdg-label">000°</div>
+    </div>
+  </div>
+
+  <!-- ── NAV MODE BADGE + HUD STRIP (bottom-left) ─────────────────────────── -->
+  <!-- UX: Proximity — nav context + HUD values co-located bottom-left -->
+  <div id="nav-hud-area" class="map-overlay">
+    <div class="nav-mode-badge" id="nav-mode-hud" data-mode="free">FREE</div>
+    <div class="map-hud">
+      <div class="hud-group">
+        <div class="hud-item">
+          <span class="hud-label">ALT</span>
+          <span class="hud-value" id="ov-alt">—</span>
+          <span class="hud-unit">m</span>
+        </div>
+        <div class="hud-divider"></div>
+        <div class="hud-item">
+          <span class="hud-label">AGL</span>
+          <span class="hud-value" id="ov-agl">—</span>
+          <span class="hud-unit">m</span>
+        </div>
+      </div>
+      <div class="hud-sep"></div>
+      <div class="hud-group">
+        <div class="hud-item">
+          <span class="hud-label">GND SPD</span>
+          <span class="hud-value" id="ov-spd">—</span>
+          <span class="hud-unit">m/s</span>
+        </div>
+        <div class="hud-divider"></div>
+        <div class="hud-item">
+          <span class="hud-label">CLIMB</span>
+          <span class="hud-value" id="ov-climb">—</span>
+          <span class="hud-unit">m/s</span>
+        </div>
+      </div>
+      <div class="hud-sep"></div>
+      <div class="hud-group">
+        <div class="hud-item">
+          <span class="hud-label">HDG</span>
+          <span class="hud-value" id="ov-hdg">—</span>
+          <span class="hud-unit">°</span>
+        </div>
+        <div class="hud-divider"></div>
+        <div class="hud-item">
+          <span class="hud-label">HOME</span>
+          <span class="hud-value" id="ov-home">—</span>
+          <span class="hud-unit">m</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── MAP TOOLBAR (right-center vertical) ──────────────────────────────── -->
+  <div class="map-overlay map-overlay-rc">
+    <div class="map-toolbar">
+
+      <div class="map-tool-group">
+        <div class="map-tool-label">NAV</div>
+        <button class="map-tool-btn active" id="btn-nav-free" title="Free navigation [Tab]" data-nav="free">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="2" y1="12" x2="22" y2="12"/>
+            <path d="M12 2a15.3 15.3 0 010 20M12 2a15.3 15.3 0 000 20"/>
+          </svg>
+          <span>FREE</span><kbd>Tab</kbd>
+        </button>
+        <button class="map-tool-btn" id="btn-nav-turntable" title="Turntable [Tab]" data-nav="turntable">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="23,4 23,10 17,10"/>
+            <path d="M20.49 15a9 9 0 11-2.12-9.36L23 10"/>
+          </svg>
+          <span>TABLE</span><kbd>Tab</kbd>
+        </button>
+        <button class="map-tool-btn" id="btn-nav-heli" title="Heli FPV [Tab]" data-nav="heli">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+          <span>HELI</span><kbd>Tab</kbd>
+        </button>
+      </div>
+
+      <div class="map-tool-divider"></div>
+
+      <div class="map-tool-group">
+        <div class="map-tool-label">CAM</div>
+        <button class="map-tool-btn" id="btn-follow" title="Follow vehicle [F]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4"/>
+            <line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/>
+            <line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/>
+          </svg>
+          <span>LOCK</span><kbd>F</kbd>
+        </button>
+        <button class="map-tool-btn" id="btn-home-cam" title="Reset camera [H]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>
+            <polyline points="9,22 9,12 15,12 15,22"/>
+          </svg>
+          <span>HOME</span><kbd>H</kbd>
+        </button>
+        <button class="map-tool-btn" id="btn-goto-vehicle" title="Fly to vehicle [G]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="3,11 22,2 13,21 11,13 3,11"/>
+          </svg>
+          <span>GOTO</span><kbd>G</kbd>
+        </button>
+      </div>
+
+      <div class="map-tool-divider"></div>
+
+      <div class="map-tool-group">
+        <div class="map-tool-label">ZOOM</div>
+        <button class="map-tool-btn" id="btn-zoom-in" title="Zoom in [+]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+          <span>IN</span><kbd>+</kbd>
+        </button>
+        <button class="map-tool-btn" id="btn-zoom-out" title="Zoom out [−]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+          <span>OUT</span><kbd>−</kbd>
+        </button>
+      </div>
+
+      <div class="map-tool-divider"></div>
+
+      <div class="map-tool-group">
+        <div class="map-tool-label">VIEW</div>
+        <button class="map-tool-btn" id="btn-map-style" title="Toggle map style [M]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="1,6 1,22 8,18 16,22 23,18 23,2 16,6 8,2"/>
+            <line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/>
+          </svg>
+          <span>SAT</span><kbd>M</kbd>
+        </button>
+        <button class="map-tool-btn" id="btn-clear-trail" title="Clear trail [C]">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="3,6 5,6 21,6"/>
+            <path d="M19,6l-1,14a2,2,0,0,1-2,2H8a2,2,0,0,1-2-2L5,6"/>
+          </svg>
+          <span>TRAIL</span><kbd>C</kbd>
+        </button>
+      </div>
+
+    </div>
+  </div>
+</main>
+
+
+<!-- ══════════════════════════════════════════════════════════════════════
+     DETAIL DRAWER — slides in from right, overlays map (no shrinking)
+     UX: Progressive Disclosure, Hick's Law (6 focused tabs), Proximity
+     ══════════════════════════════════════════════════════════════════════ -->
+<!-- ══════════════════════════════════════════════════════════════════════
+     LEFT PANEL — slides in from left, mirrored layout to right panel
+     Operator assignable: drag modules into this panel from right or tray
+     ══════════════════════════════════════════════════════════════════════ -->
+<aside id="left-panel">
+
+  <!-- Left panel header -->
+  <div class="lm-panel-header">
+    <span class="lm-panel-title">
+      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+        <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+      </svg>
+      PANELS
+    </span>
+    <span class="lm-drag-hint">drag tabs to rearrange</span>
+    <button class="drawer-close-btn" id="btn-left-panel-close" title="Close left panel">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+        <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- Left tab bar — layout.js populates this -->
+  <div id="left-panel-tabbar">
+    <!-- dynamic -->
+  </div>
+
+  <!-- Left panel content -->
+  <div id="left-panel-content">
+    <!-- module panes moved here by layout.js -->
+  </div>
+
+</aside><!-- #left-panel -->
+
+
+<!-- ══════════════════════════════════════════════════════════════════════
+     RIGHT PANEL (detail-drawer) — slides in from right
+     ══════════════════════════════════════════════════════════════════════ -->
+<aside id="detail-drawer">
+
+  <!-- Drawer header: vehicle identity + close button -->
+  <div id="drawer-header">
+    <div id="drawer-vehicle-info">
+      <!-- selected-vehicle-badge renders here -->
+      <span class="pill topbar-vehicle-pill" id="drawer-vehicle-badge" style="border:none;background:none;padding:0;">
+        <span style="color:var(--t-lo);font-size:10px;">Select a vehicle on the map</span>
+      </span>
+      <!-- inline status micro-pills inside drawer header -->
+      <span class="drawer-status-pills">
+        <span class="dpill dpill-arm" id="pill-arm-2">
+          <span class="dot" id="arm-dot-2"></span>
+          <span id="arm-label-2">—</span>
+        </span>
+        <span class="dpill dpill-mode" id="dpill-mode">
+          <span id="mode-label-2" style="color:var(--cyan);font-family:var(--font-mono);font-weight:700;font-size:10px;">—</span>
+        </span>
+        <span class="dpill" id="dpill-gps">
+          <span class="dot" id="gps-dot-2"></span>
+          <span id="gps-fix-label-2" style="font-size:9px;">—</span>
+        </span>
+        <span class="dpill" id="dpill-batt">
+          <span id="batt-pct-2" style="font-family:var(--font-mono);font-size:10px;font-weight:700;">—%</span>
+        </span>
+      </span>
+    </div>
+    <button class="drawer-close-btn" id="btn-drawer-close" title="Close panel [Esc]">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+        <line x1="18" y1="6" x2="6" y2="18"/>
+        <line x1="6" y1="6" x2="18" y2="18"/>
+      </svg>
+    </button>
+  </div>
+
+  <!-- Tab bar — layout.js renders tab buttons here dynamically -->
+  <div id="drawer-tabs">
+    <!-- dynamically populated by layout.js -->
+  </div>
+
+  <!-- Drawer content — tabbed panes, scrollable -->
+  <div id="drawer-content">
+
+    <!-- ── DATA TAB — live telemetry (was left sidebar) ── -->
+    <div id="dtab-data" class="dtab-pane active">
+
+      <!-- "No vehicle" overlay inside data pane -->
+      <div id="no-vehicle-placeholder" class="no-vehicle-msg">
+        <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity:0.35">
+          <polygon points="12,2 22,20 2,20"/>
+        </svg>
+        <span>No Vehicle Selected</span>
+        <span style="font-size:10px;color:var(--t-lo);text-align:center;line-height:1.5">
+          Select a vehicle from the Fleet panel<br>or click a chip on the map
+        </span>
+      </div>
+
+      <!-- Left-sidebar panels (all IDs preserved) -->
+      <div id="left-sidebar">
+
+        <!-- Position -->
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-indicator"></span>
+            <span class="panel-title">Position</span>
+          </div>
+          <div class="panel-body">
+            <div class="dr"><span class="dr-label">Lat</span><span class="dr-val v-cyan" id="lat">—</span><span class="dr-unit">°</span></div>
+            <div class="dr"><span class="dr-label">Lon</span><span class="dr-val v-cyan" id="lon">—</span><span class="dr-unit">°</span></div>
+            <div class="dr"><span class="dr-label">Alt MSL</span><span class="dr-val" id="alt-msl">—</span><span class="dr-unit">m</span></div>
+            <div class="dr"><span class="dr-label">Alt AGL</span><span class="dr-val v-green" id="alt-rel">—</span><span class="dr-unit">m</span></div>
+          </div>
+        </div>
+
+        <!-- Velocity & Heading -->
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-indicator"></span>
+            <span class="panel-title">Velocity &amp; Heading</span>
+          </div>
+          <div class="panel-body">
+            <div class="dr"><span class="dr-label">Airspeed</span><span class="dr-val" id="airspeed">—</span><span class="dr-unit">m/s</span></div>
+            <div class="dr"><span class="dr-label">Gnd Spd</span><span class="dr-val" id="gndspeed">—</span><span class="dr-unit">m/s</span></div>
+            <div class="dr"><span class="dr-label">Climb</span><span class="dr-val" id="climb">—</span><span class="dr-unit">m/s</span></div>
+            <div class="dr"><span class="dr-label">Heading</span><span class="dr-val" id="heading">—</span><span class="dr-unit">°</span></div>
+            <div class="dr"><span class="dr-label">Throttle</span><span class="dr-val" id="throttle">—</span><span class="dr-unit">%</span></div>
+            <div class="dr"><span class="dr-label">Vz</span><span class="dr-val" id="vz">—</span><span class="dr-unit">m/s</span></div>
+          </div>
+        </div>
+
+        <!-- Battery -->
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-indicator"></span>
+            <span class="panel-title">Battery</span>
+          </div>
+          <div class="panel-body">
+            <div class="dr"><span class="dr-label">Voltage</span><span class="dr-val v-yellow" id="batt-v">—</span><span class="dr-unit">V</span></div>
+            <div class="dr"><span class="dr-label">Current</span><span class="dr-val" id="batt-i">—</span><span class="dr-unit">A</span></div>
+            <div class="dr"><span class="dr-label">Remaining</span><span class="dr-val" id="batt-pct">—</span><span class="dr-unit">%</span></div>
+            <div class="dr"><span class="dr-label">Consumed</span><span class="dr-val" id="batt-mah">—</span><span class="dr-unit">mAh</span></div>
+            <div style="padding:4px 10px 6px">
+              <div class="batt-bar-bg"><div class="batt-bar" id="batt-bar" style="width:0%"></div></div>
+              <div class="text-sm text-muted" id="batt-cells">—</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Attitude -->
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-indicator"></span>
+            <span class="panel-title">Attitude</span>
+          </div>
+          <div class="panel-body compact">
+            <div class="horizon-wrap">
+              <canvas id="horizon" width="200" height="200"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- Environment -->
+        <div class="panel">
+          <div class="panel-header">
+            <span class="panel-indicator"></span>
+            <span class="panel-title">Environment</span>
+          </div>
+          <div class="panel-body">
+            <div class="dr"><span class="dr-label">Home Dist</span><span class="dr-val" id="home-dist">—</span><span class="dr-unit">m</span></div>
+            <div class="dr"><span class="dr-label">Terrain</span><span class="dr-val" id="terrain-h">—</span><span class="dr-unit">m</span></div>
+            <div class="dr"><span class="dr-label">Rangefinder</span><span class="dr-val" id="rangefinder">—</span><span class="dr-unit">m</span></div>
+            <div class="dr"><span class="dr-label">Wind Dir</span><span class="dr-val" id="wind-dir">—</span><span class="dr-unit">°</span></div>
+            <div class="dr"><span class="dr-label">Wind Spd</span><span class="dr-val" id="wind-speed">—</span><span class="dr-unit">m/s</span></div>
+            <div class="dr"><span class="dr-label">VPS Status</span><span class="dr-val" id="vps-health">—</span><span class="dr-unit" id="vps-ekf">—</span></div>
+            <div class="dr"><span class="dr-label">VPS Age</span><span class="dr-val" id="vps-age">—</span><span class="dr-unit">ms</span></div>
+            <div class="dr"><span class="dr-label">VPS XY</span><span class="dr-val" id="vps-xy">—</span><span class="dr-unit">m</span></div>
+            <div class="dr"><span class="dr-label">VPS Yaw</span><span class="dr-val" id="vps-yaw">—</span><span class="dr-unit">°</span></div>
+          </div>
+        </div>
+
+      </div><!-- #left-sidebar -->
+    </div><!-- #dtab-data -->
+
+
+    <!-- ── CONTROLS TAB — flight modes + arm/takeoff/land/loiter ── -->
+    <div id="dtab-controls" class="dtab-pane">
+      <!-- Phase 1 flight mode panel injected by app.js -->
+
+      <!-- Basic flight controls -->
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-indicator" style="background:var(--amber)"></span>
+          <span class="panel-title">Flight Control</span>
+          <span id="cmd-status" style="margin-left:auto;font-size:9px;color:var(--t-lo);font-family:var(--font-mono)">—</span>
+        </div>
+        <div class="panel-body">
+          <div style="padding:8px;">
+            <!-- Takeoff / Land / Loiter row -->
+            <div style="display:flex;gap:4px;align-items:center;margin-bottom:6px;">
+              <input class="input" id="takeoff-alt" type="number" step="0.1" placeholder="Alt m" style="max-width:64px;font-size:10px;">
+              <button class="btn btn-accent" id="btn-takeoff" style="flex:1;">↑ Takeoff</button>
+              <button class="btn" id="btn-land" style="flex:1;">↓ Land</button>
+            </div>
+            <div style="display:flex;gap:4px;align-items:center;margin-bottom:6px;">
+              <input class="input" id="loiter-time"  type="number" step="1"   placeholder="Time s" style="max-width:60px;font-size:10px;">
+              <input class="input" id="loiter-alt"   type="number" step="0.1" placeholder="Alt m"  style="max-width:60px;font-size:10px;">
+              <button class="btn" id="btn-loiter" style="flex:1;">⊙ Loiter</button>
+            </div>
+            <!-- Mission JSON quick-upload -->
+            <div style="font-size:8px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;color:var(--t-lo);margin-bottom:4px;">Quick Mission Upload (JSON)</div>
+            <textarea class="input" id="mission-txt" rows="2" placeholder='[{"lat":47.39,"lon":8.54,"alt":10}]' style="font-size:10px;margin-bottom:4px;"></textarea>
+            <button class="btn btn-accent" id="btn-mission" style="width:100%;font-size:10px;">⬆ Upload Mission</button>
+          </div>
+        </div>
+      </div>
+    </div><!-- #dtab-controls -->
+
+
+    <!-- ── MISSION TAB — mission planner + fence + rally ── -->
+    <div id="dtab-mission" class="dtab-pane">
+      <!-- Phase 1 panels injected by app.js into #phase1-panels -->
+    </div>
+
+
+    <!-- ── PREFLIGHT TAB — checklist + calibration ── -->
+    <div id="dtab-preflight" class="dtab-pane">
+      <!-- Phase 2 preflight + calibration injected by app.js -->
+    </div>
+
+
+    <!-- ── SENSORS TAB — navigation, EKF, GPS detail ── -->
+    <div id="dtab-sensors" class="dtab-pane">
+
+      <!-- Navigation -->
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-indicator"></span>
+          <span class="panel-title">Navigation</span>
+        </div>
+        <div class="panel-body">
+          <div class="dr"><span class="dr-label">WP Seq</span><span class="dr-val v-cyan" id="wp-seq">—</span></div>
+          <div class="dr"><span class="dr-label">WP Dist</span><span class="dr-val" id="wp-dist">—</span><span class="dr-unit">m</span></div>
+          <div class="dr"><span class="dr-label">Alt Error</span><span class="dr-val" id="alt-err">—</span><span class="dr-unit">m</span></div>
+          <div class="dr"><span class="dr-label">XTrack</span><span class="dr-val" id="xtrack">—</span><span class="dr-unit">m</span></div>
+        </div>
+      </div>
+
+      <!-- EKF Status -->
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-indicator"></span>
+          <span class="panel-title">EKF Status</span>
+        </div>
+        <div class="panel-body compact">
+          <div class="ekf-row"><span class="ekf-label">Velocity</span><div class="ekf-bar-bg"><div class="ekf-bar" id="ekf-vel"></div></div><span class="ekf-val" id="ekf-vel-v">—</span></div>
+          <div class="ekf-row"><span class="ekf-label">Pos Horiz</span><div class="ekf-bar-bg"><div class="ekf-bar" id="ekf-ph"></div></div><span class="ekf-val" id="ekf-ph-v">—</span></div>
+          <div class="ekf-row"><span class="ekf-label">Pos Vert</span><div class="ekf-bar-bg"><div class="ekf-bar" id="ekf-pv"></div></div><span class="ekf-val" id="ekf-pv-v">—</span></div>
+          <div class="ekf-row"><span class="ekf-label">Compass</span><div class="ekf-bar-bg"><div class="ekf-bar" id="ekf-comp"></div></div><span class="ekf-val" id="ekf-comp-v">—</span></div>
+          <div class="ekf-row"><span class="ekf-label">Terrain</span><div class="ekf-bar-bg"><div class="ekf-bar" id="ekf-ter"></div></div><span class="ekf-val" id="ekf-ter-v">—</span></div>
+        </div>
+      </div>
+
+      <!-- GPS Detail -->
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-indicator"></span>
+          <span class="panel-title">GPS Detail</span>
+        </div>
+        <div class="panel-body">
+          <div class="dr"><span class="dr-label">HDOP</span><span class="dr-val" id="gps-hdop">—</span></div>
+          <div class="dr"><span class="dr-label">VDOP</span><span class="dr-val" id="gps-vdop">—</span></div>
+          <div class="dr"><span class="dr-label">GPS Spd</span><span class="dr-val" id="gps-speed">—</span><span class="dr-unit">m/s</span></div>
+          <div class="dr"><span class="dr-label">Course</span><span class="dr-val" id="gps-course">—</span><span class="dr-unit">°</span></div>
+        </div>
+      </div>
+
+    </div><!-- #dtab-sensors -->
+
+
+    <!-- ── LINK TAB — connection + parameters ── -->
+    <div id="dtab-link" class="dtab-pane">
+
+      <!-- MAVLink Connection panel -->
+      <div class="panel" id="panel-connection">
+        <div class="panel-header">
+          <span class="panel-indicator" id="conn-panel-dot" style="background:var(--red)"></span>
+          <span class="panel-title">MAVLink Link</span>
+        </div>
+        <div class="panel-body">
+          <div class="flex flex-col gap-6" style="padding:8px;">
+            <div id="conn-status-block" class="flex flex-col gap-3">
+              <div class="flex gap-4 items-center">
+                <span id="conn-mode-badge"
+                      style="font-size:9px;padding:2px 6px;border-radius:2px;
+                             background:var(--cyan);color:#001a1d;font-weight:700;
+                             letter-spacing:.05em">AUTO</span>
+                <span id="conn-scan-status" class="text-sm text-muted"
+                      style="font-size:10px;flex:1">Scanning…</span>
+              </div>
+              <div id="conn-active-row"
+                   style="display:none;background:rgba(34,197,94,.07);
+                          border:1px solid rgba(34,197,94,.22);border-radius:2px;
+                          padding:4px 8px;font-size:10px;font-family:monospace;
+                          word-break:break-all;color:var(--green)">
+              </div>
+            </div>
+            <div class="flex gap-4">
+              <button class="btn btn-accent" id="btn-rescan" style="font-size:10px;">↻ Rescan</button>
+            </div>
+            <details style="font-size:11px;">
+              <summary style="cursor:pointer;color:var(--t-lo);user-select:none;list-style:none;padding:2px 0">
+                ▶ Manual override
+              </summary>
+              <div class="flex flex-col gap-4" style="margin-top:8px">
+                <input class="input" id="conn-string"
+                       placeholder="udpin:0.0.0.0:14550 · tcp:host:5760 · /dev/ttyACM0"
+                       style="font-family:monospace;font-size:10px;"/>
+                <div class="flex gap-4 items-center">
+                  <select class="input" id="conn-baud" style="max-width:90px">
+                    <option value="9600">9600</option>
+                    <option value="38400">38400</option>
+                    <option value="57600" selected>57600</option>
+                    <option value="115200">115200</option>
+                    <option value="230400">230400</option>
+                    <option value="460800">460800</option>
+                  </select>
+                  <button class="btn" id="btn-connect">Connect</button>
+                  <button class="btn" id="btn-connect-auto">Auto</button>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+
+      <!-- Phase 2 param manager injected by app.js -->
+    </div><!-- #dtab-link -->
+
+    <!-- ── CHARTS TAB — Phase 3 rolling telemetry charts ── -->
+    <div id="dtab-charts" class="dtab-pane">
+      <!-- Phase 3 charts panel injected by app.js -->
+    </div><!-- #dtab-charts -->
+
+    <!-- ── LOGS TAB — Phase 3 flight log manager ── -->
+    <div id="dtab-logs" class="dtab-pane">
+      <!-- Phase 3 log manager panel injected by app.js -->
+    </div><!-- #dtab-logs -->
+
+    <!-- ── VIDEO TAB — Phase 3 MJPEG video stream ── -->
+    <div id="dtab-video" class="dtab-pane">
+      <!-- Phase 3 video panel injected by app.js -->
+    </div><!-- #dtab-video -->
+
+    <!-- ── GAMEPAD TAB — Phase 3 joystick / RC override ── -->
+    <div id="dtab-gamepad" class="dtab-pane">
+      <!-- Phase 3 joystick panel injected by app.js -->
+    </div><!-- #dtab-gamepad -->
+
+    <!-- ── VEHICLES TAB — Phase 4 multi-vehicle manager ── -->
+    <div id="dtab-vehicles" class="dtab-pane">
+      <!-- Phase 4 vehicle list panel injected by app.js -->
+    </div><!-- #dtab-vehicles -->
+
+    <!-- ── SWARM TAB — Phase 4 swarm mission sender ── -->
+    <div id="dtab-swarm" class="dtab-pane">
+      <!-- Phase 4 swarm panel injected by app.js -->
+    </div><!-- #dtab-swarm -->
+
+    <!-- ── FORMATION TAB — Phase 4 formation planner ── -->
+    <div id="dtab-formation" class="dtab-pane">
+      <!-- Phase 4 formation planner injected by app.js -->
+    </div><!-- #dtab-formation -->
+
+    <!-- ── ADSB TAB — Phase 4 ADS-B collision avoidance display ── -->
+    <div id="dtab-adsb" class="dtab-pane">
+      <!-- Phase 4 ADS-B panel injected by app.js -->
+    </div><!-- #dtab-adsb -->
+
+  </div><!-- #drawer-content -->
+</aside><!-- #detail-drawer -->
+
+<!-- Hidden pool: pane divs live here when not in any panel -->
+<div id="module-pool" aria-hidden="true" style="display:none;"></div>
+
+<!-- Floating panel windows rendered here by layout.js -->
+<div id="float-root"></div>
+
+
+<!-- ══════════════════════════════════════════════════════════════════════
+     LOG PANEL — slides up from bottom, tabbed
+     ══════════════════════════════════════════════════════════════════════ -->
+<div id="log-panel">
+  <div id="log-panel-header">
+    <!-- Tabs -->
+    <div class="tab-bar" style="flex:1;">
+      <div class="tab active" data-target="log-content">Status Log</div>
+      <div class="tab" data-target="rc-content">RC&nbsp;<span id="rssi-badge" style="color:var(--t-lo);font-size:9px;font-weight:400">RSSI —</span></div>
+      <div class="tab" data-target="servo-content">Servos</div>
+      <div class="tab" data-target="vibe-content">Vibration</div>
+    </div>
+    <!-- Close -->
+    <button class="topbar-icon-btn" id="btn-log-close" title="Close log" style="padding:0 8px;border-radius:0;">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+        <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+      </svg>
+    </button>
+  </div>
+  <div id="log-panel-body">
+    <div class="tab-content active" id="log-content">
+      <div id="log-wrap"></div>
+    </div>
+    <div class="tab-content" id="rc-content">
+      <div style="padding:8px 10px;">
+        <div id="rc-wrap"></div>
+      </div>
+    </div>
+    <div class="tab-content" id="servo-content">
+      <div style="padding:8px 10px;">
+        <div id="servo-wrap"></div>
+      </div>
+    </div>
+    <div class="tab-content" id="vibe-content">
+      <div style="padding:8px 10px;">
+        <div class="dr"><span class="dr-label">Vibe X</span><span class="dr-val" id="vibe-x">—</span></div>
+        <div class="dr"><span class="dr-label">Vibe Y</span><span class="dr-val" id="vibe-y">—</span></div>
+        <div class="dr"><span class="dr-label">Vibe Z</span><span class="dr-val" id="vibe-z">—</span></div>
+        <div class="text-sm text-muted mt-4">Clipping: <span id="clipping">—</span></div>
+      </div>
+    </div>
+  </div>
+</div><!-- #log-panel -->
+
+<!-- Backdrop — closes log panel -->
+<div id="drawer-backdrop"></div>
+
+<!-- ══════════════════════════════════════════════════════════════════════
+     SEARCH PALETTE (Fusion-360-style command palette)
+     ══════════════════════════════════════════════════════════════════════ -->
+<div id="search-palette" role="dialog" aria-label="Quick Search" aria-modal="true">
+  <div id="search-box">
+    <div id="search-input-wrap">
+      <svg id="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="8"/>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+      </svg>
+      <input id="search-input" type="text" placeholder="Search commands, modules, views…" autocomplete="off" spellcheck="false"/>
+      <kbd id="search-esc-hint">ESC</kbd>
+    </div>
+    <div id="search-results"></div>
+    <div id="search-footer">
+      <span><kbd>↑↓</kbd> navigate</span>
+      <span><kbd>↵</kbd> execute</span>
+      <span><kbd>S</kbd> or <kbd>Ctrl K</kbd> to open</span>
+    </div>
+  </div>
+</div>
+
+<!-- App Entry Point -->
+<script type="module" src="/static/js/app.js"></script>
+
+</body>
+</html>

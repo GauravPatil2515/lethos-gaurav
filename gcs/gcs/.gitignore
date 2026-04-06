@@ -1,0 +1,39 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+gcsenv/
+venv/
+.venv/
+
+# dotenv
+.env
+
+# Docker overrides (local only)
+docker-compose.override.yml
+
+# Pytest
+.pytest_cache/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+
+# Logs
+*.log
+
+# Relay tokens / secrets
+.tokens.local
+relay/.tokens.local
+*.bak

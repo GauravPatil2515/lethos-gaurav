@@ -1,0 +1,4 @@
+opencv-python-headless>=4.8
+pyzmq>=25.0
+msgpack>=1.0
+numpy>=1.24

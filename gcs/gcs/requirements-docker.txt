@@ -1,0 +1,14 @@
+# ── GCS runtime dependencies (minimal — production only) ────────────────
+# Do not use the full requirements.txt (pip freeze) for Docker builds.
+
+# Web framework + ASGI server
+fastapi==0.129.0
+uvicorn[standard]==0.41.0
+python-multipart==0.0.22
+
+# MAVLink
+pymavlink==2.4.49
+pyserial==3.5
+
+# Pydantic (FastAPI dep)
+pydantic==2.12.5

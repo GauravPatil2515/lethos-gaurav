@@ -1,0 +1,4 @@
+# geo_matching dependencies
+# These are already present in node_c/requirements.txt — listed here for clarity.
+opencv-python-headless>=4.8
+numpy>=1.24

@@ -1,0 +1,58 @@
+# ══════════════════════════════════════════════════════════════════════════
+#  GCS — docker-compose.yml
+#
+#  DEFAULT MODE: SITL over UDP (no hardware required, fully cross-platform)
+#
+#  Quick start:
+#    docker compose up --build
+#    Then open http://localhost:8000 in your browser.
+#
+#  With a real UAV (serial port):
+#    docker compose -f docker-compose.yml -f docker-compose.hardware.yml up --build
+#
+#  With ArduPilot SITL running on this machine:
+#    Start SITL first, then:
+#    docker compose up --build
+#    (SITL must output to 127.0.0.1:14550 or use --out=127.0.0.1:14550)
+# ══════════════════════════════════════════════════════════════════════════
+
+services:
+  gcs:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gcs:latest
+    container_name: gcs
+
+    # ── Ports ─────────────────────────────────────────────────────────────
+    ports:
+      - "${GCS_PORT:-8000}:8000"      # HTTP / WebSocket
+      - "${SITL_UDP_PORT:-14550}:14550/udp"  # MAVLink SITL UDP input
+
+    # ── Environment ───────────────────────────────────────────────────────
+    environment:
+      # SITL over UDP — GCS listens for incoming MAVLink packets on port 14550.
+      # ArduPilot SITL: add --out=127.0.0.1:14550  (or host.docker.internal on
+      # Docker Desktop) when starting sim_vehicle.py.
+      SERIAL_DEVICE: "${SERIAL_DEVICE:-udpin:0.0.0.0:14550}"
+      SERIAL_BAUD:   "${SERIAL_BAUD:-57600}"
+      BROADCAST_HZ:  "${BROADCAST_HZ:-20}"
+
+    # ── Restart policy ────────────────────────────────────────────────────
+    restart: unless-stopped
+
+    # ── Healthcheck ───────────────────────────────────────────────────────
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout:  5s
+      retries:  3
+      start_period: 20s
+
+    # ── Logging ───────────────────────────────────────────────────────────
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

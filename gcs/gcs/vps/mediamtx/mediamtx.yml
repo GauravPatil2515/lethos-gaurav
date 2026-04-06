@@ -1,0 +1,48 @@
+###############################################
+# MediaMTX configuration — Raspberry Pi 5
+#
+# Forward-facing camera → WebRTC (sub-500ms)
+# Viewer: http://<tailscale-ip>:8889
+###############################################
+
+# ── Global ──────────────────────────────────
+logLevel: info
+logDestinations: [stdout]
+
+# ── API ─────────────────────────────────────
+api: yes
+apiAddress: :9997
+
+# ── RTSP ────────────────────────────────────
+rtsp: yes
+rtspAddress: :8554
+protocols: [tcp, udp]
+
+# ── WebRTC ──────────────────────────────────
+webrtc: yes
+webrtcAddress: :8889
+webrtcICEServers2: []
+
+# ── HLS (optional, higher latency) ─────────
+hls: no
+
+# ── Paths (camera sources) ──────────────────
+paths:
+  # Primary: Pi camera via rpicam-vid (best latency on Pi 5)
+  cam_forward:
+    source: rpiCamera
+    rpiCameraWidth: 1280
+    rpiCameraHeight: 720
+    rpiCameraFPS: 30
+    rpiCameraCodec: h264
+    rpiCameraIDRPeriod: 15
+    rpiCameraBitrate: 2000000
+
+  # Fallback: USB camera via v4l2 + FFmpeg
+  # Uncomment if rpicamera is not available
+  # cam_forward_usb:
+  #   runOnInit: >
+  #     ffmpeg -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 30
+  #     -i /dev/video1 -c:v libx264 -preset ultrafast -tune zerolatency
+  #     -f rtsp rtsp://localhost:$RTSP_PORT/$MTX_PATH
+  #   runOnInitRestart: yes

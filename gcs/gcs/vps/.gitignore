@@ -1,0 +1,27 @@
+# ── Large data files (generated offline, not committed) ──
+data/dem/*.tif
+data/dem/*.img
+data/dem/*.hgt
+data/satellite_db/index.faiss
+data/satellite_db/metadata.json
+
+# ── ML models (downloaded separately) ────────────────────
+models/
+*.tflite
+*.bmodel
+
+# ── Rust build artefacts ──────────────────────────────────
+node_a/target/
+
+# ── Python ────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# ── Secrets ───────────────────────────────────────────────
+.env
+
+# ── Docker ────────────────────────────────────────────────
+*.log

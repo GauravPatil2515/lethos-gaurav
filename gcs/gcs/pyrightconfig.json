@@ -1,0 +1,14 @@
+{
+  "pythonVersion": "3.13",
+  "pythonPlatform": "Linux",
+  "venvPath": "/home/gaurav/miniconda3",
+  "venv": ".",
+  "extraPaths": [
+    "./vps",
+    "./vps/geo_matching"
+  ],
+  "reportMissingImports": "warning",
+  "reportMissingTypeStubs": "none",
+  "reportGeneralTypeIssues": "warning",
+  "typeCheckingMode": "basic"
+}
