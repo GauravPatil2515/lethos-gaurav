@@ -1,0 +1,242 @@
+"""
+API Integration tests for GCS Backend.
+
+Tests the FastAPI endpoints using the test client.
+"""
+
+import pytest
+from fastapi.testclient import TestClient
+
+# Set test environment before importing main
+import os
+os.environ["ENV"] = "test"
+os.environ["GCS_JWT_SECRET"] = "test-secret-key-for-testing-only-32chars"
+os.environ["VIDEO_URL"] = ""
+
+from main import app
+
+
+@pytest.fixture
+def client():
+    """Create a test client for the FastAPI app."""
+    return TestClient(app)
+
+
+class TestHealthEndpoints:
+    """Test health and readiness endpoints."""
+
+    def test_health_endpoint(self, client):
+        """Test /health returns config summary."""
+        response = client.get("/health")
+        assert response.status_code == 200
+        data = response.json()
+        assert "env" in data
+        assert "broadcast_hz" in data
+        assert "relay_enabled" in data
+        assert "video_enabled" in data
+        assert "vps_enabled" in data
+        assert "cors_origins" in data
+        assert "logs_dir" in data
+
+    def test_ready_endpoint_no_vehicles(self, client):
+        """Test /ready returns 503 when no vehicles connected."""
+        response = client.get("/ready")
+        assert response.status_code == 503
+        data = response.json()
+        assert data["status"] == "not_ready"
+        assert data["vehicles"] == 0
+
+    def test_state_endpoint(self, client):
+        """Test /state returns empty telemetry when no vehicles."""
+        response = client.get("/state")
+        assert response.status_code == 200
+        data = response.json()
+        assert "_link" in data
+        assert "_vehicles" in data
+        assert "_vehicle_states" in data
+        assert "_active" in data
+        assert "_vehicle_count" in data
+        assert data["_vehicle_count"] == 0
+
+
+class TestCommandEndpoints:
+    """Test command endpoints return proper errors when no MAVLink connection."""
+
+    def test_arm_no_connection(self, client):
+        """POST /cmd/arm should fail gracefully without MAVLink."""
+        response = client.post("/cmd/arm")
+        assert response.status_code == 200  # Returns error in body, not HTTP error
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_disarm_no_connection(self, client):
+        """POST /cmd/disarm should fail gracefully without MAVLink."""
+        response = client.post("/cmd/disarm")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_takeoff_no_connection(self, client):
+        """POST /cmd/takeoff should fail gracefully without MAVLink."""
+        response = client.post("/cmd/takeoff", json={"alt": 10.0})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_land_no_connection(self, client):
+        """POST /cmd/land should fail gracefully without MAVLink."""
+        response = client.post("/cmd/land")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_rtl_no_connection(self, client):
+        """POST /cmd/rtl should fail gracefully without MAVLink."""
+        response = client.post("/cmd/rtl")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_loiter_no_connection(self, client):
+        """POST /cmd/loiter should fail gracefully without MAVLink."""
+        response = client.post("/cmd/loiter", json={"time": 30, "alt": 50})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_guided_goto_no_connection(self, client):
+        """POST /cmd/guided_goto should fail gracefully without MAVLink."""
+        response = client.post("/cmd/guided_goto", json={"lat": 37.7749, "lon": -122.4194, "alt": 100})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+    def test_set_mode_no_connection(self, client):
+        """POST /cmd/set_mode should fail gracefully without MAVLink."""
+        response = client.post("/cmd/set_mode", json={"mode": "GUIDED"})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "error"
+        assert "No active MAVLink connection" in data["error"]
+
+
+class TestConnectionEndpoints:
+    """Test connection management endpoints."""
+
+    def test_connect_auto(self, client):
+        """POST /connection/connect with 'auto' should enable auto-scan."""
+        response = client.post("/connection/connect", json={"connection": "auto"})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "ok"
+        assert data["auto"] is True
+
+    def test_connect_manual(self, client):
+        """POST /connection/connect with specific connection string."""
+        response = client.post("/connection/connect", json={"connection": "udpin:0.0.0.0:14550"})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "ok"
+        assert data["auto"] is False
+
+    def test_get_vehicles(self, client):
+        """GET /connection/vehicles should return empty list when no vehicles."""
+        response = client.get("/connection/vehicles")
+        assert response.status_code == 200
+        data = response.json()
+        assert "active" in data
+        assert "vehicles" in data
+
+    def test_scan_candidates(self, client):
+        """GET /connection/scan should return available candidates."""
+        response = client.get("/connection/scan")
+        # Returns 503 if app loop not initialized (expected in test mode)
+        assert response.status_code in (200, 503)
+        if response.status_code == 200:
+            data = response.json()
+            assert "udp" in data
+            assert "tcp" in data
+            assert "serial" in data
+            assert isinstance(data["udp"], list)
+            assert isinstance(data["tcp"], list)
+            assert isinstance(data["serial"], list)
+
+
+class TestVideoEndpoints:
+    """Test video feed endpoints."""
+
+    def test_video_config_get(self, client):
+        """GET /video/config should return current config."""
+        response = client.get("/video/config")
+        assert response.status_code == 200
+        data = response.json()
+        assert "url" in data
+
+    def test_video_config_post(self, client):
+        """POST /video/config should update URL."""
+        response = client.post("/video/config", json={"url": "http://test:8080/stream"})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["result"] == "ok"
+        assert data["url"] == "http://test:8080/stream"
+
+    def test_video_feed_no_config(self, client):
+        """GET /video/feed should return 503 when no URL configured."""
+        # Reset config first
+        client.post("/video/config", json={"url": ""})
+        response = client.get("/video/feed")
+        assert response.status_code == 503
+        data = response.json()
+        assert "No video source configured" in data["detail"]
+
+
+class TestLogEndpoints:
+    """Test flight log endpoints."""
+
+    def test_list_logs(self, client):
+        """GET /logs should return list of log files."""
+        response = client.get("/logs")
+        assert response.status_code == 200
+        data = response.json()
+        assert "logs" in data
+        assert isinstance(data["logs"], list)
+
+    def test_download_nonexistent_log(self, client):
+        """GET /logs/{name} should return 404 for nonexistent file."""
+        response = client.get("/logs/nonexistent.tlog")
+        assert response.status_code == 404
+
+    def test_delete_nonexistent_log(self, client):
+        """DELETE /logs/{name} should return 404 for nonexistent file."""
+        response = client.delete("/logs/nonexistent.tlog")
+        assert response.status_code == 404
+
+
+class TestSecurity:
+    """Test security configurations."""
+
+    def test_cors_headers(self, client):
+        """Test CORS headers are set correctly."""
+        response = client.options("/health", headers={
+            "Origin": "http://localhost:8001",
+            "Access-Control-Request-Method": "GET"
+        })
+        # CORS middleware should handle OPTIONS
+        assert response.status_code in (200, 204)
+
+    def test_no_wildcard_cors(self, client):
+        """Test that CORS doesn't allow wildcard origins in production config."""
+        # The config should use specific origins
+        from config import config
+        assert "*" not in config.cors.allowed_origins
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

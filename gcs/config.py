@@ -40,7 +40,7 @@ def _env_bool(key: str, default: bool = False) -> bool:
     return val in ("1", "true", "yes", "on")
 
 
-@dataclass(frozen=True)
+@dataclass
 class ConnectionConfig:
     """MAVLink connection configuration."""
     serial_baud: int = field(default_factory=lambda: _env_int("SERIAL_BAUD", 57600))
@@ -50,6 +50,11 @@ class ConnectionConfig:
     probe_timeout: float = field(default_factory=lambda: _env_float("PROBE_TIMEOUT", 6.0))
     scan_interval: float = field(default_factory=lambda: _env_float("SCAN_INTERVAL", 8.0))
     stale_timeout: float = field(default_factory=lambda: _env_float("STALE_TIMEOUT", 120.0))
+    
+    # Runtime state (mutable)
+    auto_mode: bool = True
+    fixed_connection: str | None = None
+    explicit_conn: str | None = field(default_factory=lambda: _env("MAV_CONNECTION") or _env("SERIAL_DEVICE"))
     
     # Candidate interfaces for auto-discovery
     udp_candidates: list[str] = field(default_factory=lambda: [
