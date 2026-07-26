@@ -4,20 +4,12 @@ Vehicle Manager for managing MAVLink links and vehicles.
 
 from __future__ import annotations
 
-import asyncio
-import datetime
-import json
 import logging
 import os
 import pathlib
-import platform as _platform
-import re
-import socket
-import sys
 import threading
 import time as _time
 import queue as _queue
-from contextlib import asynccontextmanager
 from typing import Any
 
 try:
@@ -25,7 +17,7 @@ try:
 except ImportError:
     _serial_list_ports = None
 
-from chatgen import UAVParser, create_connection, mavlink_reader
+from chatgen import UAVParser, create_connection
 from pymavlink import mavutil
 
 try:
@@ -71,6 +63,7 @@ TCP_CANDIDATES = [
 SERIAL_BAUDS = [57600, 115200, 921600]
 FC_VIDS = {0x26AC, 0x0483, 0x3162, 0x10C4, 0x0403, 0x1546, 0x1209}
 
+
 def _is_serial(conn: str) -> bool:
     return not any(conn.lower().startswith(p) for p in ("udp", "tcp", "serial:", "auto"))
 
@@ -106,6 +99,7 @@ class VehicleManager:
     _IGNORE_TYPES = {6, 18, 26, 27}   # GCS, ONBOARD_CONTROLLER, ADSB, GIMBAL
 
     def __init__(self):
+        self.log = logging.getLogger(__name__)
         self._lock      = threading.Lock()
         self._vehicles:  dict[int, _Vehicle] = {}
         self._links:     dict[str, _Link]    = {}
@@ -318,6 +312,15 @@ class VehicleManager:
             link = self._links.get(v.link)
             return (link.conn if link else None), sid
 
+    def get_conn_for_sysid(self, sysid: int) -> mavutil.mavfile | None:
+        """Return MAVLink connection for the given sysid, or None if not found."""
+        with self._lock:
+            v = self._vehicles.get(sysid)
+            if v is None:
+                return None
+            link = self._links.get(v.link)
+            return link.conn if link else None
+
     # --- link lifecycle ---------------------------------------------------
 
     def register_link(self, conn_str: str, conn, baud: int) -> threading.Event:
@@ -336,7 +339,7 @@ class VehicleManager:
                 link.conn.close()
             except Exception:
                 pass
-        self.log.info("Link closed: %s", conn_str)
+            self.log.info("Link closed: %s", conn_str)
 
     def close_all(self) -> None:
         with self._lock:
@@ -367,10 +370,3 @@ class VehicleManager:
                           if now - c.get('_seen', 0) > 60.0]
             for icao in stale_adsb:
                 del self._adsb_vehicles[icao]
-
-# We need a logger. We'll set it up in the same way as in main.py.
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
-log = logging.getLogger(__name__)

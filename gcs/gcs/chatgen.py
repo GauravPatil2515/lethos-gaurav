@@ -11,13 +11,16 @@ than being hand-coded.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
-import sys
 import time
 from typing import Any
 
 from pymavlink import mavextra, mavutil
+
+# Module-level logger
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # MAVLink sentinel constants  (not always present in pymavlink builds)
@@ -25,6 +28,14 @@ from pymavlink import mavextra, mavutil
 
 UINT16_MAX = getattr(mavutil.mavlink, "UINT16_MAX", 65535)
 UINT8_MAX  = getattr(mavutil.mavlink, "UINT8_MAX", 255)
+
+# ---------------------------------------------------------------------------
+# HOME position for VPS coordinate conversion
+# Defaults to (0, 0) to avoid silently plotting in San Francisco.
+# Set HOME_LAT and HOME_LON environment variables to your actual home position.
+# ---------------------------------------------------------------------------
+_HOME_LAT: float = float(os.environ.get("HOME_LAT", "0.0"))
+_HOME_LON: float = float(os.environ.get("HOME_LON", "0.0"))
 
 # ---------------------------------------------------------------------------
 # Enum look-up helpers  (strip verbose prefixes for cleaner output)
@@ -137,14 +148,16 @@ class UAVParser:
         # voltages array: individual cell mV values; 65535 = not populated
         voltages = [v / 1000.0 for v in msg.voltages if v != 65535]
         # current_battery: cA (-1 = unknown); current_consumed: mAh (-1 = unknown)
+        time_remaining = getattr(msg, 'time_remaining', 0)
+        temperature = getattr(msg, 'temperature', 32767)
         self.state["battery"].update({
             "cell_voltages_v": voltages,
             "current_a":       msg.current_battery / 100.0 if msg.current_battery != -1 else None,
             "consumed_mah":    msg.current_consumed if msg.current_consumed >= 0 else None,
             "remaining_pct":   msg.battery_remaining if msg.battery_remaining >= 0 else None,
-            "time_remaining_s": msg.time_remaining if msg.time_remaining > 0 else None,
+            "time_remaining_s": time_remaining if time_remaining > 0 else None,
             # temperature: cdegC (INT16_MAX = invalid)
-            "temperature_c":   round(msg.temperature / 100.0, 2) if msg.temperature != 32767 else None,
+            "temperature_c":   round(temperature / 100.0, 2) if temperature != 32767 else None,
         })
 
     def _handle_gps_raw_int(self, msg) -> None:
@@ -322,21 +335,16 @@ class UAVParser:
         })
 
     def _handle_vision_position_estimate(self, msg) -> None:
-        import os
-        # Match node A defaults
-        home_lat = float(os.environ.get("HOME_LAT", 37.7749))
-        home_lon = float(os.environ.get("HOME_LON", -122.4194))
-        
         dn = msg.x
         de = msg.y
         r_earth = 6378137.0
         
         d_lat = math.degrees(dn / r_earth)
-        d_lon = math.degrees(de / (r_earth * math.cos(math.radians(home_lat))))
+        d_lon = math.degrees(de / (r_earth * math.cos(math.radians(_HOME_LAT))))
         
         self.state["vps"].update({
-            "lat_deg":   home_lat + d_lat,
-            "lon_deg":   home_lon + d_lon,
+            "lat_deg":   _HOME_LAT + d_lat,
+            "lon_deg":   _HOME_LON + d_lon,
             "alt_m":     -msg.z if math.isfinite(msg.z) else 0.0,
             "x_m":       round(msg.x, 4),
             "y_m":       round(msg.y, 4),
@@ -448,7 +456,7 @@ def create_connection(device: str = "udpin:0.0.0.0:14550", baud: int = 57600,
 # ---------------------------------------------------------------------------
 
 def mavlink_reader(conn: mavutil.mavfile, on_message, stop_event=None,
-                   silence_timeout: float = 60.0) -> None:
+                   silence_timeout: float = 60.0, tlog_file=None) -> None:
     """
     Blocking reader loop — reads MAVLink frames and invokes *on_message(msg)*
     for each valid message.
@@ -459,6 +467,8 @@ def mavlink_reader(conn: mavutil.mavfile, on_message, stop_event=None,
     * *silence_timeout*:  seconds of total silence before the reader gives up
                           and returns (default 60 s — conservative so a brief
                           serial hiccup does not kill an active link).
+    * *tlog_file*:        optional file handle to write raw MAVLink bytes for
+                          flight log recording (tlog format).
 
     Returns when the link goes silent for *silence_timeout* seconds, a fatal
     OS-level error occurs, or *stop_event* is set.
@@ -471,18 +481,29 @@ def mavlink_reader(conn: mavutil.mavfile, on_message, stop_event=None,
             if msg is None:
                 consecutive_timeouts += 1
                 if consecutive_timeouts > max_timeouts:
-                    print(f"[mavlink_reader] {silence_timeout:.0f}s silence — returning",
-                          file=sys.stderr)
+                    log.warning("[mavlink_reader] %.0fs silence — returning", silence_timeout)
                     return
                 continue
             consecutive_timeouts = 0
             if msg.get_type() == "BAD_DATA":
                 continue
+
+            # Write raw MAVLink bytes to tlog file if provided
+            if tlog_file is not None:
+                try:
+                    buf = msg.get_msgbuf()
+                    if buf:
+                        tlog_file.write(buf)
+                        tlog_file.flush()
+                except Exception:
+                    # Don't let tlog errors break the reader
+                    pass
+
             try:
                 on_message(msg)
             except Exception as exc:
-                print(f"[mavlink_reader] callback error: {exc}", file=sys.stderr)
+                log.error("[mavlink_reader] callback error: %s", exc)
         except Exception as exc:
-            print(f"[mavlink_reader] {exc}", file=sys.stderr)
+            log.error("[mavlink_reader] %s", exc)
             return   # fatal — tell connector to reconnect
 

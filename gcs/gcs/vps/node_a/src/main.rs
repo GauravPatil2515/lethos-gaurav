@@ -1,6 +1,6 @@
 //! Node A — MAVLink Vision Bridge (Rust)
 //!
-//! Subscribes to Node B (velocity) and Node C (position) over ZMQ,
+//! Subscribes to Node B (velocity), Node C (position), and Node D (elevation) over ZMQ,
 //! formats VISION_POSITION_ESTIMATE MAVLink messages, and sends them
 //! to mavlink-router via UDP.
 //!
@@ -8,7 +8,7 @@
 //! intentionally a thin bridge, not a custom EKF.
 
 use anyhow::{Context, Result};
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use mavlink::ardupilotmega::{MavMessage, VISION_POSITION_ESTIMATE_DATA};
 use mavlink::MavHeader;
 use serde::Deserialize;
@@ -44,6 +44,12 @@ struct PositionMsg {
     ts: u64,
 }
 
+#[derive(Debug, Deserialize, Clone, Default)]
+struct ElevationMsg {
+    agl_m: f64,
+    ts: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Shared state between ZMQ subscriber threads and the publisher loop
 // ---------------------------------------------------------------------------
@@ -52,6 +58,7 @@ struct PositionMsg {
 struct VpsState {
     velocity: Option<(VelocityMsg, Instant)>,
     position: Option<(PositionMsg, Instant)>,
+    elevation: Option<(ElevationMsg, Instant)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -87,6 +94,14 @@ fn build_vision_position_estimate(
     // mavlink crate v0.13 exposes only the core 7 fields of VISION_POSITION_ESTIMATE.
     // Covariance and reset_counter are MAVLink v2 extension fields not included in this
     // crate version — ArduPilot treats missing extension fields as NaN (unknown).
+    // 
+    // yaw: Use NaN when velocity is near zero (undefined heading). EKF3 will ignore NaN.
+    let yaw = if vx.abs() < 0.01 && vy.abs() < 0.01 {
+        f32::NAN
+    } else {
+        vx.atan2(vy)
+    };
+
     let msg = MavMessage::VISION_POSITION_ESTIMATE(VISION_POSITION_ESTIMATE_DATA {
         usec,
         x,
@@ -94,7 +109,7 @@ fn build_vision_position_estimate(
         z,
         roll: 0.0,
         pitch: 0.0,
-        yaw: vx.atan2(vy), // heading from velocity vector as coarse yaw hint
+        yaw,
     });
 
     let mut buf = Cursor::new(Vec::with_capacity(64));
@@ -112,6 +127,7 @@ fn main() -> Result<()> {
 
     let node_b_addr = env::var("NODE_B_ADDR").unwrap_or_else(|_| "tcp://127.0.0.1:5556".into());
     let node_c_addr = env::var("NODE_C_ADDR").unwrap_or_else(|_| "tcp://127.0.0.1:5557".into());
+    let node_d_addr = env::var("NODE_D_ADDR").unwrap_or_else(|_| "tcp://127.0.0.1:5558".into());
     let mav_out_addr = env::var("MAVLINK_OUT_ADDR").unwrap_or_else(|_| "127.0.0.1:14551".into());
     let publish_hz: f64 = env::var("PUBLISH_HZ")
         .unwrap_or_else(|_| "30".into())
@@ -134,6 +150,7 @@ fn main() -> Result<()> {
     info!("Node A starting");
     info!("  Node B addr: {}", node_b_addr);
     info!("  Node C addr: {}", node_c_addr);
+    info!("  Node D addr: {}", node_d_addr);
     info!("  MAVLink out: {}", mav_out_addr);
     info!("  Publish Hz:  {}", publish_hz);
     info!("  Home:        ({}, {})", home_lat, home_lon);
@@ -154,10 +171,10 @@ fn main() -> Result<()> {
         loop {
             match sub.recv_multipart(0) {
                 Ok(parts) if parts.len() >= 2 => {
-                    info!("Received multipart with {} parts, topic: {:?}", parts.len(), parts[0]);
+                    debug!("Received multipart with {} parts, topic: {:?}", parts.len(), parts[0]);
                     match rmp_serde::from_slice::<VelocityMsg>(&parts[1]) {
                         Ok(msg) => {
-                            info!("vel: vx={:.3} vy={:.3} conf={:.2}", msg.vx, msg.vy, msg.confidence);
+                            debug!("vel: vx={:.3} vy={:.3} conf={:.2}", msg.vx, msg.vy, msg.confidence);
                             let mut s = state_b.lock().unwrap();
                             s.velocity = Some((msg, Instant::now()));
                         }
@@ -186,10 +203,10 @@ fn main() -> Result<()> {
         loop {
             match sub.recv_multipart(0) {
                 Ok(parts) if parts.len() >= 2 => {
-                    info!("Received multipart with {} parts", parts.len());
+                    debug!("Received multipart with {} parts", parts.len());
                     match rmp_serde::from_slice::<PositionMsg>(&parts[1]) {
                         Ok(msg) => {
-                            info!("pos: lat={:.6} lon={:.6} conf={:.2}", msg.lat, msg.lon, msg.confidence);
+                            debug!("pos: lat={:.6} lon={:.6} conf={:.2}", msg.lat, msg.lon, msg.confidence);
                             let mut s = state_c.lock().unwrap();
                             s.position = Some((msg, Instant::now()));
                         }
@@ -199,6 +216,38 @@ fn main() -> Result<()> {
                 Ok(_) => warn!("Unexpected multipart from Node C"),
                 Err(e) => {
                     error!("ZMQ recv error (Node C): {}", e);
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+    });
+
+    // --- ZMQ subscriber thread: Node D (elevation/AGL) ---
+    let state_d = Arc::clone(&state);
+    let addr_d = node_d_addr.clone();
+    thread::spawn(move || {
+        let ctx = zmq::Context::new();
+        let sub = ctx.socket(zmq::SUB).expect("ZMQ SUB socket");
+        sub.set_subscribe(b"elev").expect("subscribe elev topic");
+        sub.connect(&addr_d).expect("connect Node D");
+        info!("Subscribed to Node D elevation at {}", addr_d);
+
+        loop {
+            match sub.recv_multipart(0) {
+                Ok(parts) if parts.len() >= 2 => {
+                    debug!("Received multipart with {} parts", parts.len());
+                    match rmp_serde::from_slice::<ElevationMsg>(&parts[1]) {
+                        Ok(msg) => {
+                            debug!("elev: agl_m={:.2}", msg.agl_m);
+                            let mut s = state_d.lock().unwrap();
+                            s.elevation = Some((msg, Instant::now()));
+                        }
+                        Err(e) => warn!("Failed to decode elevation msg: {}", e),
+                    }
+                }
+                Ok(_) => warn!("Unexpected multipart from Node D"),
+                Err(e) => {
+                    error!("ZMQ recv error (Node D): {}", e);
                     thread::sleep(Duration::from_secs(1));
                 }
             }
@@ -223,9 +272,9 @@ fn main() -> Result<()> {
     loop {
         let loop_start = Instant::now();
 
-        let (vel, pos) = {
+        let (vel, pos, elev) = {
             let s = state.lock().unwrap();
-            (s.velocity.clone(), s.position.clone())
+            (s.velocity.clone(), s.position.clone(), s.elevation.clone())
         };
 
         // Check freshness
@@ -233,6 +282,9 @@ fn main() -> Result<()> {
             .as_ref()
             .map_or(false, |(_, t)| t.elapsed() < stale_timeout);
         let pos_fresh = pos
+            .as_ref()
+            .map_or(false, |(_, t)| t.elapsed() < stale_timeout);
+        let elev_fresh = elev
             .as_ref()
             .map_or(false, |(_, t)| t.elapsed() < stale_timeout);
 
@@ -244,6 +296,7 @@ fn main() -> Result<()> {
 
         let mut mode = String::from("NO_POSITION");
         let mut maybe_xy: Option<(f64, f64)> = None;
+        let mut z_ned: f32 = 0.0;
 
         if pos_fresh {
             if let Some((ref p, _)) = pos {
@@ -253,6 +306,14 @@ fn main() -> Result<()> {
                 dr_active = false;
                 dr_distance_m = 0.0;
                 mode = String::from("VPS_ACTIVE");
+
+                // Use elevation data if available, otherwise use baro (z=0 for NED means home altitude)
+                if elev_fresh {
+                    if let Some((ref e, _)) = elev {
+                        // AGL altitude -> NED z (negative down)
+                        z_ned = -(e.agl_m as f32);
+                    }
+                }
 
                 if sent_count % 120 == 0 {
                     info!(
@@ -289,6 +350,13 @@ fn main() -> Result<()> {
                         maybe_xy = Some((x, y));
                         last_xy = Some((x, y));
                         mode = String::from("DR_ONLY");
+
+                        // Use last known elevation for DR mode
+                        if elev_fresh {
+                            if let Some((ref e, _)) = elev {
+                                z_ned = -(e.agl_m as f32);
+                            }
+                        }
                     } else {
                         dr_active = false;
                         last_xy = None;
@@ -306,7 +374,7 @@ fn main() -> Result<()> {
                 .as_micros() as u64;
 
             match build_vision_position_estimate(
-                x as f32, y as f32, 0.0, // z = 0 (let baro/EKF handle altitude)
+                x as f32, y as f32, z_ned,
                 vx as f32, vy as f32,
                 usec,
                 seq,
@@ -324,8 +392,8 @@ fn main() -> Result<()> {
             }
             if sent_count % 300 == 0 {
                 info!(
-                    "Sent {} VISION msgs (skipped {}) | mode={} pos_fresh={} vel_fresh={}",
-                    sent_count, skip_count, mode, pos_fresh, vel_fresh
+                    "Sent {} VISION msgs (skipped {}) | mode={} pos_fresh={} vel_fresh={} elev_fresh={}",
+                    sent_count, skip_count, mode, pos_fresh, vel_fresh, elev_fresh
                 );
             }
 
