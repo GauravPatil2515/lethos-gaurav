@@ -14,12 +14,13 @@ Environment variables (all optional):
 See config.py for full configuration options.
 """
 
+from __future__ import annotations
+
 import asyncio
 import datetime
 import json
 import logging
 import os
-import pathlib
 import platform as _platform
 import re
 import socket
@@ -39,11 +40,9 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from chatgen import UAVParser, create_connection, mavlink_reader
 from pymavlink import mavutil
-import config
 
 try:
     import websockets as _websockets          # used by relay bridge mode
@@ -58,42 +57,48 @@ except ImportError:
 # Import centralized config
 from config import config, validate_config, get_config_summary
 
-# Candidate interfaces - use config
+# Import core modules
+from core.connection_manager import ConnectionManager
+from core.vehicle_manager import VehicleManager
+
+# Import API routers
+from api import commands, connections, video, logs
+
+# ---------------------------------------------------------------------------
+# Configuration constants (from config module)
+# ---------------------------------------------------------------------------
+
 UDP_CANDIDATES = config.connection.udp_candidates
 TCP_CANDIDATES = config.connection.tcp_candidates
 SERIAL_BAUDS = config.connection.serial_bauds
 FC_VIDS = config.connection.fc_vids
 
-# Probe/scan tunables from config
 PROBE_TIMEOUT = config.connection.probe_timeout
 SCAN_INTERVAL = config.connection.scan_interval
 STALE_TIMEOUT = config.connection.stale_timeout
 
-# Flight-log storage directory
 LOGS_DIR = config.logs.directory
 
-# Relay bridge config
 RELAY_URL = config.relay.url
 RELAY_BRIDGE_TOKEN = config.relay.bridge_token
 RELAY_CHANNEL = config.relay.channel
 RELAY_DEVICE_NAME = config.relay.device_name
 
-# CORS configuration
 ALLOWED_ORIGINS = config.cors.allowed_origins
+ALLOWED_METHODS = config.cors.allowed_methods
+ALLOWED_HEADERS = config.cors.allowed_headers
 
-# Broadcast rate
 BROADCAST_HZ = config.connection.broadcast_hz
 
-# Connection mode
 FIXED_CONNECTION = os.getenv("MAV_CONNECTION") or os.getenv("SERIAL_DEVICE")
 AUTO_MODE = FIXED_CONNECTION is None
 
-# Serial baud
 SERIAL_BAUD = config.connection.serial_baud
 
 
 def _is_serial(conn: str) -> bool:
     return not any(conn.lower().startswith(p) for p in ("udp", "tcp", "serial:", "auto"))
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -103,231 +108,15 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Connection manager (imported from core)
-# ---------------------------------------------------------------------------
-
-from core.connection_manager import ConnectionManager
-from core.vehicle_manager import VehicleManager
-
-
-# ---------------------------------------------------------------------------
-# Relay bridge — command executor + upstream WebSocket loop
-# ---------------------------------------------------------------------------
-
-async def _execute_relay_command(endpoint: str, body: dict) -> dict:
-    """
-    Execute a MAVLink command received from a remote relay operator.
-    Returns a result dict identical to the local REST command endpoints.
-    """
-    endpoint = endpoint.strip().rstrip("/")
-    try:
-        if endpoint == "/cmd/arm":
-            _send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [1])
-            return {"result": "ok", "command": "arm"}
-
-        elif endpoint == "/cmd/disarm":
-            _send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [0])
-            return {"result": "ok", "command": "disarm"}
-
-        elif endpoint == "/cmd/rtl":
-            _send_command_long(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, [])
-            return {"result": "ok", "command": "rtl"}
-
-        elif endpoint == "/cmd/takeoff":
-            alt = float(body.get("alt", 10.0))
-            _send_command_long(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
-                               [0, 0, 0, 0, 0, 0, alt])
-            return {"result": "ok", "command": "takeoff", "alt": alt}
-
-        elif endpoint == "/cmd/land":
-            alt = float(body.get("alt", 0.0))
-            _send_command_long(mavutil.mavlink.MAV_CMD_NAV_LAND,
-                               [0, 0, 0, 0, 0, 0, alt])
-            return {"result": "ok", "command": "land", "alt": alt}
-
-        elif endpoint == "/cmd/loiter":
-            t   = float(body.get("time", 10.0))
-            alt = float(body.get("alt",  0.0))
-            _send_command_long(mavutil.mavlink.MAV_CMD_NAV_LOITER_TIME,
-                               [t, 0, 0, 0, 0, 0, alt])
-            return {"result": "ok", "command": "loiter", "time": t, "alt": alt}
-
-        elif endpoint == "/cmd/mission":
-            # Mission upload is complex; skip relay for now
-            return {"result": "error",
-                    "error": "Mission upload via relay is not supported yet"}
-
-        elif endpoint == "/cmd/guided_goto":
-            conn, ts, tc = _conn_targets()
-            if conn is None:
-                raise RuntimeError("No active MAVLink connection")
-            lat = float(body.get("lat", 0))
-            lon = float(body.get("lon", 0))
-            alt = float(body.get("alt", 10.0))
-            with _cmd_lock:
-                conn.mav.set_position_target_global_int_send(
-                    0,
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                    0b0000111111111000,
-                    int(lat * 1e7),
-                    int(lon * 1e7),
-                    alt,
-                    0, 0, 0,
-                    0, 0, 0,
-                    0, 0
-                )
-            return {"result": "ok", "command": "guided_goto", "lat": lat, "lon": lon, "alt": alt}
-
-        elif endpoint == "/cmd/set_mode":
-            conn, ts, tc = _conn_targets()
-            if conn is None:
-                raise RuntimeError("No active MAVLink connection")
-            mode = body.get("mode", "GUIDED")
-            with _cmd_lock:
-                if isinstance(mode, int):
-                    conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode)
-                else:
-                    mode_map = conn.mode_mapping()
-                    if mode_map and mode.upper() in mode_map:
-                        mode_id = mode_map[mode.upper()]
-                        conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
-                    else:
-                        conn.mav.command_long_send(
-                            int(ts), int(tc),
-                            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
-                            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                            0, 0, 0, 0, 0, 0
-                        )
-            return {"result": "ok", "command": "set_mode", "mode": mode}
-
-        else:
-            return {"result": "error", "error": f"Unknown endpoint: {endpoint!r}"}
-
-    except RuntimeError as exc:
-        # Typical: "No active MAVLink connection"
-        return {"result": "error", "error": str(exc)}
-    except Exception as exc:
-        log.error("Relay command error (%s): %s", endpoint, exc)
-        return {"result": "error", "error": str(exc)}
-
-
-async def _relay_bridge_loop() -> None:
-    """
-    Bridge mode: maintain an upstream WebSocket to the relay server.
-
-    - Pushes full telemetry at BROADCAST_HZ to remote clients.
-    - Receives command messages, executes them locally, replies with command_ack.
-    - Reconnects with exponential back-off on disconnect.
-    """
-    if not RELAY_URL or not RELAY_BRIDGE_TOKEN:
-        return
-    if _websockets is None:
-        log.error("Relay bridge: 'websockets' package is not installed — bridge disabled")
-        return
-
-    url = f"{RELAY_URL.rstrip('/')}/ws/bridge"
-    _bridge_headers = {"Authorization": f"Bearer {RELAY_BRIDGE_TOKEN}"}
-    log.info("Relay bridge enabled  relay=%s  channel=%s  device=%s",
-             RELAY_URL, RELAY_CHANNEL, RELAY_DEVICE_NAME)
-
-    backoff     = 1.0
-    MAX_BACKOFF = 60.0
-
-    # Assigned by the server after the hello/welcome handshake
-    _assigned_bridge_id: list[str] = [""]
-
-    while True:
-        try:
-            async with _websockets.connect(
-                url,
-                additional_headers = _bridge_headers,
-                ping_interval  = 20,
-                ping_timeout   = 15,
-                max_size       = 4 * 1024 * 1024,   # 4 MB
-            ) as ws:
-                log.info("Relay bridge connected  channel=%s  device=%s",
-                         RELAY_CHANNEL, RELAY_DEVICE_NAME)
-                backoff = 1.0  # reset on success
-
-                # Send hello immediately so the server knows our device name.
-                await ws.send(json.dumps({
-                    "type":        "hello",
-                    "device_name": RELAY_DEVICE_NAME,
-                }))
-
-                # ── Telemetry sender sub-task ─────────────────────────────
-                async def _sender() -> None:
-                    interval = 1.0 / BROADCAST_HZ
-                    while True:
-                        payload = vm.get_broadcast_payload()
-                        await ws.send(json.dumps({"type": "telemetry",
-                                                  "payload": payload}))
-                        await asyncio.sleep(interval)
-
-                sender_task = asyncio.create_task(_sender())
-
-                # ── Command receiver ──────────────────────────────────────
-                try:
-                    async for raw in ws:
-                        try:
-                            msg = json.loads(raw)
-                        except (json.JSONDecodeError, TypeError):
-                            continue
-
-                        mtype = msg.get("type")
-
-                        if mtype == "welcome":
-                            # Server confirmed our registration and assigned us a bridge_id
-                            _assigned_bridge_id[0] = msg.get("bridge_id", "")
-                            log.info("Relay welcome  bridge_id=%s  device=%s",
-                                     _assigned_bridge_id[0][:8], msg.get("device_name"))
-
-                        elif mtype == "command":
-                            endpoint: str = msg.get("endpoint") or ""
-                            body:     dict = msg.get("body") or {}
-                            mid:      str  = msg.get("mid") or ""
-                            log.info("Relay cmd: %s  mid=%s",
-                                     endpoint, mid[:8] if mid else "?")
-                            result = await _execute_relay_command(endpoint, body)
-                            await ws.send(json.dumps({
-                                "type":   "command_ack",
-                                "mid":    mid,
-                                "result": result,
-                            }))
-
-                        elif mtype == "ping":
-                            await ws.send(json.dumps({"type": "pong"}))
-
-                except Exception as exc:
-                    log.warning("Relay bridge receive error: %s", exc)
-                finally:
-                    sender_task.cancel()
-                    try:
-                        await sender_task
-                    except asyncio.CancelledError:
-                        pass
-
-        except asyncio.CancelledError:
-            log.info("Relay bridge loop cancelled — shutting down")
-            return
-        except Exception as exc:
-            log.warning("Relay bridge disconnected: %s  — retry in %.0f s", exc, backoff)
-
-        await asyncio.sleep(backoff)
-        backoff = min(backoff * 2, MAX_BACKOFF)
-
-
-# ---------------------------------------------------------------------------
 # Global shared objects
 # ---------------------------------------------------------------------------
 
 ws_manager = ConnectionManager()
-vm         = VehicleManager()
-_cmd_lock  = threading.Lock()
+vm = VehicleManager()
+_cmd_lock = threading.Lock()
 
 _app_loop: asyncio.AbstractEventLoop | None = None
-_link_tasks: dict[str, asyncio.Task]  = {}
+_link_tasks: dict[str, asyncio.Task] = {}
 _reconnect_event = asyncio.Event()
 
 # ---------------------------------------------------------------------------
@@ -350,6 +139,7 @@ async def _broadcast_loop() -> None:
                     _idle_tick = 0
                     await ws_manager.broadcast(json.dumps(payload))
         await asyncio.sleep(interval)
+
 
 # ---------------------------------------------------------------------------
 # Serial port detection
@@ -386,7 +176,6 @@ def _get_serial_candidates() -> list[str]:
 
             # macOS deduplication: prefer cu.* over tty.*
             if _platform.system() == "Darwin":
-                # Skip tty.* if we already queued the matching cu.*
                 basename = re.sub(r'^/dev/(cu|tty)\.', '', dev)
                 if name.startswith("/dev/tty.") and basename in _seen_names:
                     continue          # drop tty.* duplicate
@@ -397,6 +186,7 @@ def _get_serial_candidates() -> list[str]:
         pass
     return results
 
+
 # ---------------------------------------------------------------------------
 # Link runners  (one async task per interface, self-cleaning)
 # ---------------------------------------------------------------------------
@@ -404,7 +194,6 @@ def _get_serial_candidates() -> list[str]:
 async def _run_network_link(conn_str: str, baud: int) -> None:
     """Open a UDP/TCP link and read until death."""
     # For TCP links, do a quick reachability check before calling pymavlink
-    # to avoid the internal "Connection refused sleeping" spam.
     if conn_str.lower().startswith("tcp:"):
         parts = conn_str.split(":", 2)   # ['tcp', 'host', 'port']
         if len(parts) == 3:
@@ -440,7 +229,6 @@ async def _run_network_link(conn_str: str, baud: int) -> None:
         vm.on_message(msg, _cs)
 
     try:
-        # silence_timeout=60 — tolerate brief gaps without killing the link
         await _app_loop.run_in_executor(
             None, mavlink_reader, conn, _on_msg, stop, 60.0, tlog_file,
         )
@@ -479,7 +267,6 @@ async def _run_serial_link(dev: str) -> None:
             vm.on_message(msg, _dev)
 
         try:
-            # silence_timeout=60 — tolerate brief gaps without killing the link
             await _app_loop.run_in_executor(
                 None, mavlink_reader, conn, _on_msg, stop, 60.0, tlog_file,
             )
@@ -492,6 +279,7 @@ async def _run_serial_link(dev: str) -> None:
         return   # link died — connector will re-launch next cycle
 
     log.debug("Serial: no working baud for %s", dev)
+
 
 # ---------------------------------------------------------------------------
 # Main connector loop (replaces old _mavlink_connector)
@@ -569,16 +357,210 @@ async def _connector_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Relay bridge — command executor + upstream WebSocket loop
+# ---------------------------------------------------------------------------
+
+async def _execute_relay_command(endpoint: str, body: dict) -> dict:
+    """
+    Execute a MAVLink command received from a remote relay operator.
+    Returns a result dict identical to the local REST command endpoints.
+    """
+    endpoint = endpoint.strip().rstrip("/")
+    try:
+        if endpoint == "/cmd/arm":
+            await commands._send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [1])
+            return {"result": "ok", "command": "arm"}
+
+        elif endpoint == "/cmd/disarm":
+            await commands._send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [0])
+            return {"result": "ok", "command": "disarm"}
+
+        elif endpoint == "/cmd/rtl":
+            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, [])
+            return {"result": "ok", "command": "rtl"}
+
+        elif endpoint == "/cmd/takeoff":
+            alt = float(body.get("alt", 10.0))
+            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, alt])
+            return {"result": "ok", "command": "takeoff", "alt": alt}
+
+        elif endpoint == "/cmd/land":
+            alt = float(body.get("alt", 0.0))
+            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_LAND, [0, 0, 0, 0, 0, 0, alt])
+            return {"result": "ok", "command": "land", "alt": alt}
+
+        elif endpoint == "/cmd/loiter":
+            t   = float(body.get("time", 10.0))
+            alt = float(body.get("alt",  0.0))
+            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_LOITER_TIME, [t, 0, 0, 0, 0, 0, alt])
+            return {"result": "ok", "command": "loiter", "time": t, "alt": alt}
+
+        elif endpoint == "/cmd/mission":
+            return {"result": "error", "error": "Mission upload via relay is not supported yet"}
+
+        elif endpoint == "/cmd/guided_goto":
+            conn, ts, tc = commands._conn_targets()
+            if conn is None:
+                raise RuntimeError("No active MAVLink connection")
+            lat = float(body.get("lat", 0))
+            lon = float(body.get("lon", 0))
+            alt = float(body.get("alt", 10.0))
+            async with commands._cmd_lock:
+                conn.mav.set_position_target_global_int_send(
+                    0,
+                    int(ts), int(tc),
+                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                    0b0000111111111000,
+                    int(lat * 1e7),
+                    int(lon * 1e7),
+                    alt,
+                    0, 0, 0,
+                    0, 0, 0,
+                    0, 0
+                )
+            return {"result": "ok", "command": "guided_goto", "lat": lat, "lon": lon, "alt": alt}
+
+        elif endpoint == "/cmd/set_mode":
+            conn, ts, tc = commands._conn_targets()
+            if conn is None:
+                raise RuntimeError("No active MAVLink connection")
+            mode = body.get("mode", "GUIDED")
+            async with commands._cmd_lock:
+                if isinstance(mode, int):
+                    conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode)
+                else:
+                    mode_map = conn.mode_mapping()
+                    if mode_map and mode.upper() in mode_map:
+                        mode_id = mode_map[mode.upper()]
+                        conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
+                    else:
+                        conn.mav.command_long_send(
+                            int(ts), int(tc),
+                            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
+                            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                            0, 0, 0, 0, 0, 0
+                        )
+            return {"result": "ok", "command": "set_mode", "mode": mode}
+
+        else:
+            return {"result": "error", "error": f"Unknown endpoint: {endpoint!r}"}
+
+    except RuntimeError as exc:
+        return {"result": "error", "error": str(exc)}
+    except Exception as exc:
+        log.error("Relay command error (%s): %s", endpoint, exc)
+        return {"result": "error", "error": str(exc)}
+
+
+async def _relay_bridge_loop() -> None:
+    """
+    Bridge mode: maintain an upstream WebSocket to the relay server.
+
+    - Pushes full telemetry at BROADCAST_HZ to remote clients.
+    - Receives command messages, executes them locally, replies with command_ack.
+    - Reconnects with exponential back-off on disconnect.
+    """
+    if not RELAY_URL or not RELAY_BRIDGE_TOKEN:
+        return
+    if _websockets is None:
+        log.error("Relay bridge: 'websockets' package is not installed — bridge disabled")
+        return
+
+    url = f"{RELAY_URL.rstrip('/')}/ws/bridge"
+    _bridge_headers = {"Authorization": f"Bearer {RELAY_BRIDGE_TOKEN}"}
+    log.info("Relay bridge enabled  relay=%s  channel=%s  device=%s",
+             RELAY_URL, RELAY_CHANNEL, RELAY_DEVICE_NAME)
+
+    backoff     = 1.0
+    MAX_BACKOFF = 60.0
+
+    _assigned_bridge_id: list[str] = [""]
+
+    while True:
+        try:
+            async with _websockets.connect(
+                url,
+                additional_headers = _bridge_headers,
+                ping_interval  = 20,
+                ping_timeout   = 15,
+                max_size       = 4 * 1024 * 1024,   # 4 MB
+            ) as ws:
+                log.info("Relay bridge connected  channel=%s  device=%s",
+                         RELAY_CHANNEL, RELAY_DEVICE_NAME)
+                backoff = 1.0  # reset on success
+
+                # Send hello immediately so the server knows our device name.
+                await ws.send(json.dumps({
+                    "type":        "hello",
+                    "device_name": RELAY_DEVICE_NAME,
+                }))
+
+                # ── Telemetry sender sub-task ─────────────────────────────
+                async def _sender() -> None:
+                    interval = 1.0 / BROADCAST_HZ
+                    while True:
+                        payload = vm.get_broadcast_payload()
+                        await ws.send(json.dumps({"type": "telemetry", "payload": payload}))
+                        await asyncio.sleep(interval)
+
+                sender_task = asyncio.create_task(_sender())
+
+                # ── Command receiver ──────────────────────────────────────
+                try:
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except (json.JSONDecodeError, TypeError):
+                            continue
+
+                        mtype = msg.get("type")
+
+                        if mtype == "welcome":
+                            _assigned_bridge_id[0] = msg.get("bridge_id", "")
+                            log.info("Relay welcome  bridge_id=%s  device=%s",
+                                     _assigned_bridge_id[0][:8], msg.get("device_name"))
+
+                        elif mtype == "command":
+                            endpoint: str = msg.get("endpoint") or ""
+                            body:     dict = msg.get("body") or {}
+                            mid:      str  = msg.get("mid") or ""
+                            log.info("Relay cmd: %s  mid=%s", endpoint, mid[:8] if mid else "?")
+                            result = await _execute_relay_command(endpoint, body)
+                            await ws.send(json.dumps({
+                                "type":   "command_ack",
+                                "mid":    mid,
+                                "result": result,
+                            }))
+
+                        elif mtype == "ping":
+                            await ws.send(json.dumps({"type": "pong"}))
+
+                except Exception as exc:
+                    log.warning("Relay bridge receive error: %s", exc)
+                finally:
+                    sender_task.cancel()
+                    try:
+                        await sender_task
+                    except asyncio.CancelledError:
+                        pass
+
+        except asyncio.CancelledError:
+            log.info("Relay bridge loop cancelled — shutting down")
+            return
+        except Exception as exc:
+            log.warning("Relay bridge disconnected: %s  — retry in %.0f s", exc, backoff)
+
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, MAX_BACKOFF)
+
+
+# ---------------------------------------------------------------------------
 # Environment validation
 # ---------------------------------------------------------------------------
 
 def _validate_env() -> None:
     """Log warnings for missing critical environment variables on startup."""
-    warnings = []
-    if not os.getenv("HOME_LAT") or not os.getenv("HOME_LON"):
-        warnings.append("HOME_LAT/HOME_LON not set — VPS position will default to (0,0)")
-    if not os.getenv("VIDEO_URL"):
-        warnings.append("VIDEO_URL not set — /video/feed will return 503")
+    warnings = validate_config()
     for w in warnings:
         log.warning("CONFIGURATION: %s", w)
 
@@ -599,9 +581,9 @@ async def lifespan(app: FastAPI):
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     log.info("Flight logs directory: %s", LOGS_DIR.resolve())
 
-    # TODO: auto-tlog on connection — wire into VehicleManager to open
-    #   logs/flight_YYYYMMDD_HHMMSS.tlog and stream raw MAVLink bytes as
-    #   each link is established.
+    # Set up global references for API modules
+    commands.set_dependencies(vm, _app_loop, _cmd_lock)
+    connections.set_globals(vm, _app_loop)
 
     broadcast_task = asyncio.create_task(_broadcast_loop())
     connector_task = asyncio.create_task(_connector_loop())
@@ -640,13 +622,20 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=config.cors.allowed_origins,
-    allow_methods=config.cors.allowed_methods,
-    allow_headers=config.cors.allowed_headers,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=ALLOWED_METHODS,
+    allow_headers=ALLOWED_HEADERS,
 )
 
+# Include API routers
+app.include_router(commands.router)
+app.include_router(connections.router)
+app.include_router(video.router)
+app.include_router(logs.router)
+
+
 # ---------------------------------------------------------------------------
-# REST endpoints
+# Root & Health endpoints
 # ---------------------------------------------------------------------------
 
 @app.get("/", include_in_schema=False)
@@ -656,7 +645,7 @@ async def index():
 
 @app.get("/health")
 async def health():
-    return config.get_config_summary()
+    return get_config_summary()
 
 
 @app.get("/ready")
@@ -670,957 +659,10 @@ async def ready():
     )
 
 
-# ---------------------------------------------------------------------------
-# Connection management endpoints
-# ---------------------------------------------------------------------------
-
-class ConnectRequest(BaseModel):
-    connection: str
-    baud: int = 57600
-
-
-@app.post("/connect")
-async def post_connect(req: ConnectRequest):
-    """Open a new connection. Pass connection='auto' to switch to auto-scan."""
-    global AUTO_MODE, FIXED_CONNECTION
-    conn_str = req.connection.strip()
-    if conn_str.lower() == "auto":
-        AUTO_MODE = True
-        FIXED_CONNECTION = None
-        vm.scan_status = "Auto-scan requested…"
-        log.info("MAVLink: switching to AUTO mode")
-    else:
-        AUTO_MODE = False
-        FIXED_CONNECTION = conn_str
-        vm.scan_status = f"Connecting to {conn_str}…"
-        log.info("MAVLink: manual connect to %s", conn_str)
-    _reconnect_event.set()
-    return {"result": "ok", "connection": conn_str, "auto": AUTO_MODE}
-
-
-@app.get("/vehicles")
-async def get_vehicles():
-    """Return all tracked vehicles with summary info."""
-    payload = vm.get_broadcast_payload()
-    return {
-        "active": payload.get("_active"),
-        "vehicles": payload.get("_vehicles", {}),
-    }
-
-
-@app.post("/vehicles/{sysid}/select")
-async def select_vehicle(sysid: int):
-    """Select a vehicle as the active one for commands and telemetry."""
-    if sysid not in vm.all_vehicle_sysids():
-        return {"result": "error", "error": f"Vehicle sysid={sysid} not found"}
-    vm.active_sysid = sysid
-    return {"result": "ok", "active": sysid}
-
-
-@app.get("/connection/scan")
-async def get_scan_candidates():
-    serial_devs = await _app_loop.run_in_executor(None, _get_serial_candidates)
-    return {
-        "udp":    UDP_CANDIDATES,
-        "tcp":    TCP_CANDIDATES,
-        "serial": serial_devs,
-    }
-
-
 @app.get("/state")
 async def get_state():
     """Return the latest telemetry snapshot as JSON (for polling clients)."""
     return vm.get_broadcast_payload()
-
-
-# ---------------------------------------------------------------------------
-# Command helpers + endpoints
-# ---------------------------------------------------------------------------
-
-def _conn_targets(sysid: int = 0):
-    """Return (connection, target_system, target_component) for commands."""
-    conn, sid = vm.get_active_conn()
-    if conn is None:
-        return None, 0, 0
-    return conn, sysid or sid, 1
-
-
-def _send_command_long(command: int, params: list[float], sysid: int = 0) -> None:
-    """Send a MAV_CMD (command_long) to the active (or specified) vehicle."""
-    conn, ts, tc = _conn_targets(sysid)
-    if conn is None:
-        raise RuntimeError("No active MAVLink connection")
-    p = list(params) + [0.0] * (7 - len(params))
-    with _cmd_lock:
-        conn.mav.command_long_send(
-            int(ts), int(tc), int(command), 0,
-            float(p[0]), float(p[1]), float(p[2]),
-            float(p[3]), float(p[4]), float(p[5]), float(p[6]),
-        )
-
-
-# Pydantic models for command endpoints
-class TakeoffBody(BaseModel):
-    alt: float = 10.0
-
-
-class LandBody(BaseModel):
-    alt: float = 0.0
-
-
-class LoiterBody(BaseModel):
-    time: float = 10.0
-    alt: float = 0.0
-
-
-@app.post("/cmd/arm")
-async def cmd_arm():
-    try:
-        _send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [1])
-        return {"result": "ok", "command": "arm"}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.post("/cmd/disarm")
-async def cmd_disarm():
-    try:
-        _send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [0])
-        return {"result": "ok", "command": "disarm"}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.post("/cmd/takeoff")
-async def cmd_takeoff(payload: TakeoffBody = TakeoffBody()):
-    """Takeoff — JSON: {"alt": 10.0} (alt in meters, optional)."""
-    try:
-        alt = payload.alt
-        # param7 = altitude for MAV_CMD_NAV_TAKEOFF
-        _send_command_long(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, alt])
-        return {"result": "ok", "command": "takeoff", "alt": alt}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.post("/cmd/land")
-async def cmd_land(payload: LandBody = LandBody()):
-    """Land — optional JSON: {"alt": 0.0} (target altitude)."""
-    try:
-        alt = payload.alt
-        _send_command_long(mavutil.mavlink.MAV_CMD_NAV_LAND, [0, 0, 0, 0, 0, 0, alt])
-        return {"result": "ok", "command": "land", "alt": alt}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.post("/cmd/rtl")
-async def cmd_rtl():
-    try:
-        _send_command_long(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, [])
-        return {"result": "ok", "command": "rtl"}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.post("/cmd/loiter")
-async def cmd_loiter(payload: LoiterBody = LoiterBody()):
-    """Loiter — JSON: {"time": seconds, "alt": meters} (time optional)."""
-    try:
-        t = payload.time
-        alt = payload.alt
-        # MAV_CMD_NAV_LOITER_TIME: param1 = time (s), param7 = altitude
-        _send_command_long(mavutil.mavlink.MAV_CMD_NAV_LOITER_TIME, [t, 0, 0, 0, 0, 0, alt])
-        return {"result": "ok", "command": "loiter", "time": t, "alt": alt}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-def _upload_mission_blocking(conn, ts: int, tc: int, waypoints: list[dict]) -> dict:
-    """
-    Upload a mission using the MAVLink mission protocol.
-    Uses vm.wait_for_message() so the reader thread routes messages to us
-    without concurrent recv_match conflicts.
-    """
-    count = len(waypoints)
-    frame  = mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
-    wp_cmd = mavutil.mavlink.MAV_CMD_NAV_WAYPOINT
-    TIMEOUT = 5.0
-
-    # 1. Clear
-    with _cmd_lock:
-        conn.mav.mission_clear_all_send(int(ts), int(tc))
-    vm.wait_for_message(["MISSION_ACK"], 2.0)   # ignore timeout — some FCs skip this ACK
-
-    # 2. Send count
-    with _cmd_lock:
-        conn.mav.mission_count_send(int(ts), int(tc), count)
-
-    # 3. Respond to each MISSION_REQUEST_INT
-    sent = set()
-    deadline = _time.monotonic() + TIMEOUT * count + TIMEOUT
-    while len(sent) < count:
-        if _time.monotonic() > deadline:
-            return {"result": "error",
-                    "error": f"Timed out waiting for MISSION_REQUEST (sent {len(sent)}/{count})"}
-        msg = vm.wait_for_message(
-            ["MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"], TIMEOUT)
-        if msg is None:
-            return {"result": "error",
-                    "error": f"No response from autopilot (sent {len(sent)}/{count})"}
-
-        mtype = msg.get_type()
-        if mtype in ("MISSION_REQUEST_INT", "MISSION_REQUEST"):
-            seq = msg.seq
-            if seq < 0 or seq >= count:
-                return {"result": "error", "error": f"Unexpected WP seq {seq}"}
-            wp  = waypoints[seq]
-            lat = int(round(float(wp["lat"]) * 1e7))
-            lon = int(round(float(wp["lon"]) * 1e7))
-            alt = float(wp.get("alt", 10.0))
-            with _cmd_lock:
-                conn.mav.mission_item_int_send(
-                    int(ts), int(tc), seq, frame, int(wp_cmd), 0, 1,
-                    0, 0, 0, 0, lat, lon, alt,
-                )
-            sent.add(seq)
-
-        elif mtype == "MISSION_ACK":
-            result_code = msg.type
-            if result_code == 0:
-                return {"result": "ok", "mission_count": count}
-            return {"result": "error", "error": f"MISSION_ACK error code {result_code}"}
-
-    # 4. Wait for final ACK
-    ack = vm.wait_for_message(["MISSION_ACK"], TIMEOUT)
-    if ack and ack.type == 0:
-        return {"result": "ok", "mission_count": count}
-    code = ack.type if ack else "timeout"
-    return {"result": "error", "error": f"Final MISSION_ACK: {code}"}
-
-
-@app.post("/cmd/mission")
-async def cmd_mission(payload: dict):
-    """Upload a simple mission: JSON {"waypoints": [{"lat":..,"lon":..,"alt":..}, ...]}"""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        wpts = payload.get("waypoints")
-        if not isinstance(wpts, list) or not wpts:
-            raise ValueError("payload must include non-empty 'waypoints' list")
-        result = await _app_loop.run_in_executor(
-            None, _upload_mission_blocking, conn, ts, tc, wpts,
-        )
-        return result
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-# ---------------------------------------------------------------------------
-# Phase 4 — Swarm mission sender
-# ---------------------------------------------------------------------------
-
-@app.post("/swarm/mission")
-async def swarm_mission(payload: dict):
-    """
-    Upload (possibly different) missions to multiple vehicles simultaneously.
-
-    Body: {"missions": [{"sysid": 1, "waypoints": [...]}, {"sysid": 2, "waypoints": [...]}, ...]}
-
-    Each vehicle's upload runs concurrently in the thread pool.
-    Returns per-vehicle results: {"results": {"1": {...}, "2": {...}}}
-    """
-    missions = payload.get("missions")
-    if not isinstance(missions, list) or not missions:
-        return {"result": "error", "error": "Payload must include non-empty 'missions' list"}
-
-    async def _upload_one(sysid: int, wpts: list) -> dict:
-        try:
-            if sysid not in vm.all_vehicle_sysids():
-                return {"result": "error", "error": f"sysid={sysid} not connected"}
-            conn = vm.get_conn_for_sysid(sysid)
-            if conn is None:
-                return {"result": "error", "error": f"No link for sysid={sysid}"}
-            # Use sysid as target_system for this vehicle
-            return await _app_loop.run_in_executor(
-                None, _upload_mission_blocking, conn, sysid, 1, wpts,
-            )
-        except Exception as exc:
-            return {"result": "error", "error": str(exc)}
-
-    import asyncio as _asyncio
-    tasks = [
-        _upload_one(int(m.get("sysid", 0)), m.get("waypoints", []))
-        for m in missions
-        if m.get("sysid") and m.get("waypoints")
-    ]
-    results_list = await _asyncio.gather(*tasks)
-
-    results: dict[str, Any] = {}
-    for m, res in zip(missions, results_list):
-        results[str(m.get("sysid", "?"))] = res
-
-    overall = "ok" if all(r.get("result") == "ok" for r in results.values()) else "partial"
-    return {"result": overall, "results": results}
-
-
-# ---------------------------------------------------------------------------
-# Phase 1 — Guided goto, set_mode, mission/fence/rally helpers
-# ---------------------------------------------------------------------------
-
-@app.post("/cmd/guided_goto")
-async def cmd_guided_goto(payload: dict):
-    """Send vehicle to a GPS coordinate using SET_POSITION_TARGET_GLOBAL_INT."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        lat = float(payload.get("lat", 0))
-        lon = float(payload.get("lon", 0))
-        alt = float(payload.get("alt", 10.0))
-        def _send():
-            with _cmd_lock:
-                conn.mav.set_position_target_global_int_send(
-                    0,
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                    0b0000111111111000,  # type_mask: position only
-                    int(lat * 1e7),
-                    int(lon * 1e7),
-                    alt,
-                    0, 0, 0,    # velocity
-                    0, 0, 0,    # acceleration
-                    0, 0        # yaw, yaw_rate
-                )
-        await _app_loop.run_in_executor(None, _send)
-        return {"result": "ok", "command": "guided_goto", "lat": lat, "lon": lon, "alt": alt}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.post("/cmd/set_mode")
-async def cmd_set_mode(payload: dict):
-    """Change the vehicle flight mode by name or number."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        mode = payload.get("mode", "GUIDED")
-        def _send():
-            with _cmd_lock:
-                if isinstance(mode, int):
-                    conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode)
-                else:
-                    mode_map = conn.mode_mapping()
-                    if mode_map and mode.upper() in mode_map:
-                        mode_id = mode_map[mode.upper()]
-                        conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
-                    else:
-                        conn.mav.command_long_send(
-                            int(ts), int(tc),
-                            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
-                            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                            0, 0, 0, 0, 0, 0
-                        )
-        await _app_loop.run_in_executor(None, _send)
-        return {"result": "ok", "command": "set_mode", "mode": mode}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-# — RC override (joystick / gamepad) ----------------------------------------
-
-class RcOverrideBody(BaseModel):
-    channels: list[int]   # 8 PWM values (1000-2000); 0 = ignore that channel
-
-
-@app.post("/cmd/rc_override")
-async def cmd_rc_override(body: RcOverrideBody):
-    """
-    Send RC channel overrides from a gamepad or external controller.
-
-    Body: {"channels": [ch1, ch2, ch3, ch4, ch5, ch6, ch7, ch8]}
-    Each value is a PWM integer in [1000, 2000].  Send 0 to ignore a channel.
-    """
-    def _send():
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            return {"result": "error", "error": "No active MAVLink connection"}
-        # Pad / truncate to exactly 8 channels; clamp each to [0, 2000]
-        raw  = list(body.channels) + [0] * 8
-        chs  = [max(0, min(2000, int(v))) for v in raw[:8]]
-        with _cmd_lock:
-            conn.mav.rc_channels_override_send(
-                int(ts), int(tc),
-                chs[0], chs[1], chs[2], chs[3],
-                chs[4], chs[5], chs[6], chs[7],
-            )
-        return {"result": "ok"}
-
-    try:
-        return await _app_loop.run_in_executor(None, _send)
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-# — Mission download --------------------------------------------------------
-
-def _download_mission_blocking(ts: int, tc: int) -> dict:
-    """
-    Download mission from the active vehicle.
-    Uses vm.wait_for_message() so the reader thread routes messages to us
-    instead of concurrent recv_match calls on the same socket.
-    """
-    TIMEOUT = 5.0
-    conn, _, _ = _conn_targets()
-    if conn is None:
-        return {"result": "error", "error": "No active MAVLink connection"}
-    with _cmd_lock:
-        conn.mav.mission_request_list_send(int(ts), int(tc))
-    count_msg = vm.wait_for_message(["MISSION_COUNT"], TIMEOUT)
-    if count_msg is None:
-        return {"result": "error", "error": "No MISSION_COUNT from vehicle (timeout)"}
-    count = count_msg.count
-    if count == 0:
-        return {"result": "ok", "waypoints": [], "count": 0}
-    waypoints = []
-    for seq in range(count):
-        conn2, _, _ = _conn_targets()
-        if conn2 is None:
-            return {"result": "error", "error": "Connection lost during download"}
-        with _cmd_lock:
-            conn2.mav.mission_request_int_send(int(ts), int(tc), seq)
-        item = vm.wait_for_message(["MISSION_ITEM_INT", "MISSION_ITEM"], TIMEOUT)
-        if item is None:
-            return {"result": "error", "error": f"No MISSION_ITEM for seq={seq}"}
-        lat = (item.x / 1e7) if hasattr(item, 'x') else 0.0
-        lon = (item.y / 1e7) if hasattr(item, 'y') else 0.0
-        waypoints.append({
-            "seq": item.seq,
-            "lat": lat,
-            "lon": lon,
-            "alt": item.z,
-            "command": item.command,
-            "frame": item.frame,
-            "param1": item.param1,
-            "param2": item.param2,
-            "param3": item.param3,
-            "param4": item.param4,
-            "current": item.current,
-            "autocontinue": item.autocontinue,
-        })
-    return {"result": "ok", "waypoints": waypoints, "count": count}
-
-
-@app.get("/mission/download")
-async def mission_download():
-    """Download the current mission from the vehicle and return it as JSON."""
-    try:
-        _, ts, tc = _conn_targets()
-        if ts == 0:
-            raise RuntimeError("No active MAVLink connection")
-        result = await _app_loop.run_in_executor(
-            None, _download_mission_blocking, ts, tc
-        )
-        return result
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-# — Fence upload / download -------------------------------------------------
-
-@app.post("/fence/upload")
-async def fence_upload(payload: dict):
-    """Upload a geofence (inclusion or exclusion polygon)."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        points = payload.get("fence", [])
-        fence_type = payload.get("type", "inclusion")
-        if not points:
-            return {"result": "error", "error": "No fence points provided"}
-        fence_cmd = (
-            mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_INCLUSION
-            if fence_type == "inclusion"
-            else mavutil.mavlink.MAV_CMD_NAV_FENCE_POLYGON_VERTEX_EXCLUSION
-        )
-        count = len(points)
-        TIMEOUT = 5.0
-        def _send():
-            with _cmd_lock:
-                conn.mav.command_long_send(
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0,
-                    0, 0, 0, 0, 0, 0, 0
-                )
-                conn.mav.mission_clear_all_send(
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_MISSION_TYPE_FENCE
-                )
-            # Wait for MISSION_ACK instead of hardcoded sleep
-            ack = vm.wait_for_message(["MISSION_ACK"], TIMEOUT)
-            if ack is None or ack.type != 0:
-                return {"result": "error", "error": f"Fence clear MISSION_ACK: {ack.type if ack else 'timeout'}"}
-            with _cmd_lock:
-                conn.mav.mission_count_send(
-                    int(ts), int(tc), count,
-                    mavutil.mavlink.MAV_MISSION_TYPE_FENCE
-                )
-            for i, pt in enumerate(points):
-                req = vm.wait_for_message(
-                    ["MISSION_REQUEST_INT", "MISSION_REQUEST"], TIMEOUT)
-                if req is None:
-                    return {"result": "error", "error": f"No request for fence item {i}"}
-                with _cmd_lock:
-                    conn.mav.mission_item_int_send(
-                        int(ts), int(tc), i,
-                        mavutil.mavlink.MAV_FRAME_GLOBAL,
-                        fence_cmd, 0, 1,
-                        count, 0, 0, 0,
-                        int(float(pt["lat"]) * 1e7),
-                        int(float(pt["lon"]) * 1e7),
-                        0.0,
-                        mavutil.mavlink.MAV_MISSION_TYPE_FENCE
-                    )
-            ack = vm.wait_for_message(["MISSION_ACK"], TIMEOUT)
-            if ack and ack.type == 0:
-                with _cmd_lock:
-                    conn.mav.command_long_send(
-                        int(ts), int(tc),
-                        mavutil.mavlink.MAV_CMD_DO_FENCE_ENABLE, 0,
-                        1, 0, 0, 0, 0, 0, 0
-                    )
-                return {"result": "ok", "fence_points": count}
-            return {"result": "error",
-                    "error": f"Fence MISSION_ACK: {ack.type if ack else 'timeout'}"}
-        result = await _app_loop.run_in_executor(None, _send)
-        return result if isinstance(result, dict) else {"result": "ok", "fence_points": count}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.get("/fence/download")
-async def fence_download():
-    """Download the current geofence from the vehicle."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        TIMEOUT = 5.0
-        def _recv():
-            c, _, _ = _conn_targets()
-            if c is None:
-                return {"result": "ok", "fence": []}
-            with _cmd_lock:
-                c.mav.mission_request_list_send(
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_MISSION_TYPE_FENCE
-                )
-            count_msg = vm.wait_for_message(["MISSION_COUNT"], TIMEOUT)
-            if count_msg is None:
-                return {"result": "ok", "fence": [], "count": 0}
-            count = count_msg.count
-            fence = []
-            for seq in range(count):
-                c2, _, _ = _conn_targets()
-                if c2 is None:
-                    break
-                with _cmd_lock:
-                    c2.mav.mission_request_int_send(
-                        int(ts), int(tc), seq,
-                        mavutil.mavlink.MAV_MISSION_TYPE_FENCE
-                    )
-                item = vm.wait_for_message(["MISSION_ITEM_INT"], TIMEOUT)
-                if item:
-                    fence.append({
-                        "lat": item.x / 1e7,
-                        "lon": item.y / 1e7,
-                        "command": item.command,
-                        "seq": item.seq,
-                    })
-            return {"result": "ok", "fence": fence, "count": len(fence)}
-        return await _app_loop.run_in_executor(None, _recv)
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-# — Rally upload / download -------------------------------------------------
-
-@app.post("/rally/upload")
-async def rally_upload(payload: dict):
-    """Upload rally points to the vehicle."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        points = payload.get("points", [])
-        if not points:
-            return {"result": "error", "error": "No rally points provided"}
-        TIMEOUT = 5.0
-        count = len(points)
-        def _send():
-            with _cmd_lock:
-                conn.mav.mission_clear_all_send(
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_MISSION_TYPE_RALLY
-                )
-            # Wait for MISSION_ACK instead of hardcoded sleep
-            ack = vm.wait_for_message(["MISSION_ACK"], TIMEOUT)
-            if ack is None or ack.type != 0:
-                return {"result": "error", "error": f"Rally clear MISSION_ACK: {ack.type if ack else 'timeout'}"}
-            with _cmd_lock:
-                conn.mav.mission_count_send(
-                    int(ts), int(tc), count,
-                    mavutil.mavlink.MAV_MISSION_TYPE_RALLY
-                )
-            for i, pt in enumerate(points):
-                req = vm.wait_for_message(
-                    ["MISSION_REQUEST_INT", "MISSION_REQUEST"], TIMEOUT)
-                if req is None:
-                    return {"result": "error", "error": f"No request for rally point {i}"}
-                with _cmd_lock:
-                    conn.mav.mission_item_int_send(
-                        int(ts), int(tc), i,
-                        mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                        mavutil.mavlink.MAV_CMD_NAV_RALLY_POINT, 0, 1,
-                        0, 0, 0, 0,
-                        int(float(pt["lat"]) * 1e7),
-                        int(float(pt["lon"]) * 1e7),
-                        float(pt.get("alt", 50.0)),
-                        mavutil.mavlink.MAV_MISSION_TYPE_RALLY
-                    )
-            ack = vm.wait_for_message(["MISSION_ACK"], TIMEOUT)
-            if ack and ack.type == 0:
-                return {"result": "ok", "rally_points": count}
-            return {"result": "error",
-                    "error": f"Rally MISSION_ACK: {ack.type if ack else 'timeout'}"}
-        result = await _app_loop.run_in_executor(None, _send)
-        return result if isinstance(result, dict) else {"result": "ok", "rally_points": count}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.get("/params")
-async def get_params():
-    """Fetch all parameters from the active vehicle via PARAM_REQUEST_LIST."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            return {"result": "error", "error": "No active MAVLink connection"}
-
-        TIMEOUT = 15.0   # generous — large param sets can take several seconds
-
-        def _fetch():
-            c, _ts, _tc = _conn_targets()
-            if c is None:
-                return {"result": "error", "error": "No active MAVLink connection"}
-            # Request all params
-            with _cmd_lock:
-                c.mav.param_request_list_send(int(_ts), int(_tc))
-
-            params: dict[str, dict] = {}
-            expected_count: int | None = None
-            deadline = _time.monotonic() + TIMEOUT
-
-            while _time.monotonic() < deadline:
-                msg = vm.wait_for_message(["PARAM_VALUE"], timeout=2.0)
-                if msg is None:
-                    if params:
-                        break    # got some params — vehicle may have finished
-                    continue
-                name  = msg.param_id.rstrip('\x00')
-                value = float(msg.param_value)
-                ptype = int(msg.param_type)
-                if expected_count is None:
-                    expected_count = msg.param_count
-                params[name] = {
-                    "name":  name,
-                    "value": value,
-                    "type":  ptype,
-                    "index": msg.param_index,
-                }
-                if expected_count and len(params) >= expected_count:
-                    break
-
-            result_list = sorted(params.values(), key=lambda p: p["name"])
-            return {"result": "ok", "params": result_list, "count": len(result_list)}
-
-        return await _app_loop.run_in_executor(None, _fetch)
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-class SetParamBody(BaseModel):
-    name:  str
-    value: float
-
-
-@app.post("/cmd/set_param")
-async def cmd_set_param(body: SetParamBody):
-    """Set a single vehicle parameter.  JSON: {"name": "PARAM_NAME", "value": 1.0}"""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            return {"result": "error", "error": "No active MAVLink connection"}
-
-        def _send():
-            from pymavlink import mavutil as _mu
-            c, _ts, _tc = _conn_targets()
-            if c is None:
-                return {"result": "error", "error": "No active MAVLink connection"}
-            name_bytes = body.name.encode("utf-8")[:16].ljust(16, b'\x00')
-            with _cmd_lock:
-                c.mav.param_set_send(
-                    int(_ts), int(_tc),
-                    name_bytes,
-                    float(body.value),
-                    _mu.mavlink.MAV_PARAM_TYPE_REAL32,
-                )
-            # Wait for confirmation
-            ack = vm.wait_for_message(["PARAM_VALUE"], timeout=3.0)
-            if ack:
-                ack_name = ack.param_id.rstrip('\x00')
-                return {
-                    "result": "ok",
-                    "name":  ack_name,
-                    "value": float(ack.param_value),
-                }
-            return {"result": "ok", "name": body.name, "value": body.value}
-
-        return await _app_loop.run_in_executor(None, _send)
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-class CalibrateBody(BaseModel):
-    type: str   # "accel" | "compass" | "rc" | "esc"
-
-
-@app.post("/cmd/calibrate")
-async def cmd_calibrate(body: CalibrateBody):
-    """
-    Start a preflight calibration sequence.
-    Send MAV_CMD_PREFLIGHT_CALIBRATION and push progress via STATUSTEXT WebSocket.
-    type: "accel" | "compass" | "rc" | "esc"
-    """
-    try:
-        cal_type = body.type.lower()
-        # param order: gyro, mag, baro, rc, accel, compass/motor_offset, airspeed
-        param_map = {
-            "gyro":    [1, 0, 0, 0, 0, 0, 0],
-            "accel":   [0, 0, 0, 0, 1, 0, 0],
-            "compass": [0, 1, 0, 0, 0, 0, 0],
-            "rc":      [0, 0, 0, 1, 0, 0, 0],
-            "esc":     [0, 0, 0, 0, 0, 0, 0],   # ESC cal triggered via PARAM write (ESCCAL)
-            "baro":    [0, 0, 1, 0, 0, 0, 0],
-            "airspeed":[0, 0, 0, 0, 0, 0, 1],
-        }
-        if cal_type not in param_map:
-            return {"result": "error",
-                    "error": f"Unknown calibration type '{cal_type}'. "
-                             f"Valid: {list(param_map.keys())}"}
-
-        params = param_map[cal_type]
-        _send_command_long(
-            mavutil.mavlink.MAV_CMD_PREFLIGHT_CALIBRATION,
-            params
-        )
-        return {"result": "ok", "calibration": cal_type,
-                "note": "Watch STATUSTEXT messages on WebSocket for progress."}
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-@app.get("/rally/download")
-async def rally_download():
-    """Download rally points from the vehicle."""
-    try:
-        conn, ts, tc = _conn_targets()
-        if conn is None:
-            raise RuntimeError("No active MAVLink connection")
-        TIMEOUT = 5.0
-        def _recv():
-            c, _, _ = _conn_targets()
-            if c is None:
-                return {"result": "ok", "points": []}
-            with _cmd_lock:
-                c.mav.mission_request_list_send(
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_MISSION_TYPE_RALLY
-                )
-            count_msg = vm.wait_for_message(["MISSION_COUNT"], TIMEOUT)
-            if count_msg is None:
-                return {"result": "ok", "points": [], "count": 0}
-            count = count_msg.count
-            pts = []
-            for seq in range(count):
-                c2, _, _ = _conn_targets()
-                if c2 is None:
-                    break
-                with _cmd_lock:
-                    c2.mav.mission_request_int_send(
-                        int(ts), int(tc), seq,
-                        mavutil.mavlink.MAV_MISSION_TYPE_RALLY
-                    )
-                item = vm.wait_for_message(["MISSION_ITEM_INT"], TIMEOUT)
-                if item:
-                    pts.append({
-                        "lat": item.x / 1e7,
-                        "lon": item.y / 1e7,
-                        "alt": item.z,
-                        "seq": item.seq,
-                    })
-            return {"result": "ok", "points": pts, "count": len(pts)}
-        return await _app_loop.run_in_executor(None, _recv)
-    except Exception as exc:
-        return {"result": "error", "error": str(exc)}
-
-
-# ---------------------------------------------------------------------------
-# Video feed endpoints
-# ---------------------------------------------------------------------------
-
-# Module-level mutable config so POST /video/config can update it at runtime.
-_video_config: dict[str, str] = {
-    "url": os.getenv("VIDEO_URL", ""),
-}
-
-
-class VideoConfigBody(BaseModel):
-    url: str
-
-
-@app.get("/video/config", tags=["video"])
-async def video_get_config():
-    """Return the current MJPEG source URL."""
-    return {"url": _video_config["url"]}
-
-
-@app.post("/video/config", tags=["video"])
-async def video_set_config(body: VideoConfigBody):
-    """Update the MJPEG source URL in memory."""
-    _video_config["url"] = body.url.strip()
-    return {"result": "ok", "url": _video_config["url"]}
-
-
-@app.get("/video/feed", tags=["video"])
-async def video_feed():
-    """
-    Proxy an MJPEG stream from the configured VIDEO_URL.
-
-    Returns a StreamingResponse with media_type
-    'multipart/x-mixed-replace; boundary=frame'.
-    If the URL is not configured or the upstream connection fails,
-    returns a 503 JSON error instead of a broken stream.
-    """
-    src_url = _video_config["url"]
-
-    if not src_url:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "No video source configured. POST /video/config first."},
-        )
-
-    if _httpx is None:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "httpx is not installed; cannot proxy video stream."},
-        )
-
-    async def _mjpeg_generator():
-        try:
-            async with _httpx.AsyncClient(timeout=None) as client:
-                async with client.stream("GET", src_url) as response:
-                    async for chunk in response.aiter_bytes(4096):
-                        yield chunk
-        except _httpx.RequestError as exc:
-            log.warning("[video] upstream stream error: %s", exc)
-            # Yield nothing further — browser will see the stream end.
-        except Exception as exc:  # pragma: no cover
-            log.error("[video] unexpected error: %s", exc)
-
-    return StreamingResponse(
-        _mjpeg_generator(),
-        media_type="multipart/x-mixed-replace; boundary=frame",
-    )
-
-
-# ---------------------------------------------------------------------------
-# Flight-log endpoints
-# ---------------------------------------------------------------------------
-
-def _safe_log_path(name: str) -> pathlib.Path | None:
-    """Return an absolute path inside LOGS_DIR, or None if traversal detected."""
-    # Reject names that contain path separators or are clearly malicious
-    if any(c in name for c in ("/", "\\", "\0")) or name.startswith("."):
-        return None
-    candidate = (LOGS_DIR / name).resolve()
-    try:
-        candidate.relative_to(LOGS_DIR.resolve())
-    except ValueError:
-        return None
-    return candidate
-
-
-@app.get("/logs")
-async def list_logs():
-    """List all files in the logs/ directory sorted by modification time (newest first)."""
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    entries = []
-    for f in LOGS_DIR.iterdir():
-        if not f.is_file():
-            continue
-        stat = f.stat()
-        size = stat.st_size
-        if size < 1024:
-            size_human = f"{size} B"
-        elif size < 1024 * 1024:
-            size_human = f"{size / 1024:.1f} KB"
-        elif size < 1024 * 1024 * 1024:
-            size_human = f"{size / (1024 * 1024):.2f} MB"
-        else:
-            size_human = f"{size / (1024 * 1024 * 1024):.2f} GB"
-        entries.append({
-            "name":        f.name,
-            "size_bytes":  size,
-            "modified":    stat.st_mtime,
-            "size_human":  size_human,
-        })
-    entries.sort(key=lambda e: e["modified"], reverse=True)
-    return {"logs": entries}
-
-
-@app.get("/logs/{name}")
-async def download_log(name: str):
-    """Download a log file as an attachment. Rejects path-traversal attempts."""
-    path = _safe_log_path(name)
-    if path is None:
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    if not path.exists() or not path.is_file():
-        raise HTTPException(status_code=404, detail="Log file not found")
-    return FileResponse(
-        path=str(path),
-        filename=name,
-        media_type="application/octet-stream",
-    )
-
-
-@app.delete("/logs/{name}")
-async def delete_log(name: str):
-    """Delete a log file. Rejects path-traversal attempts."""
-    path = _safe_log_path(name)
-    if path is None:
-        raise HTTPException(status_code=400, detail="Invalid filename")
-    if not path.exists() or not path.is_file():
-        raise HTTPException(status_code=404, detail="Log file not found")
-    try:
-        path.unlink()
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-    log.info("Deleted log file: %s", name)
-    return {"result": "ok", "deleted": name}
 
 
 # ---------------------------------------------------------------------------
@@ -1631,8 +673,6 @@ async def delete_log(name: str):
 async def telemetry_ws(websocket: WebSocket):
     await ws_manager.connect(websocket)
     try:
-        # Keep the connection alive; the broadcast loop pushes data to clients.
-        # We still drain incoming frames so the browser doesn't see errors.
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
