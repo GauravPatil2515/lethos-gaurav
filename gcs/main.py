@@ -10,6 +10,8 @@ Environment variables (all optional):
   MAV_CONNECTION  — lock to ONE specific interface (skip auto-scan)
   SERIAL_BAUD     — baud rate for serial (default: 57600)
   BROADCAST_HZ    — telemetry broadcast rate (default: 20 Hz)
+
+See config.py for full configuration options.
 """
 
 import asyncio
@@ -41,6 +43,7 @@ from pydantic import BaseModel
 
 from chatgen import UAVParser, create_connection, mavlink_reader
 from pymavlink import mavutil
+import config
 
 try:
     import websockets as _websockets          # used by relay bridge mode
@@ -52,51 +55,41 @@ try:
 except ImportError:
     _httpx = None
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
+# Import centralized config
+from config import config, validate_config, get_config_summary
 
-_explicit_conn  = os.getenv("MAV_CONNECTION") or os.getenv("SERIAL_DEVICE")
-SERIAL_BAUD:  int   = int(os.getenv("SERIAL_BAUD", "57600"))
-BROADCAST_HZ: float = float(os.getenv("BROADCAST_HZ", "20"))
+# Candidate interfaces - use config
+UDP_CANDIDATES = config.connection.udp_candidates
+TCP_CANDIDATES = config.connection.tcp_candidates
+SERIAL_BAUDS = config.connection.serial_bauds
+FC_VIDS = config.connection.fc_vids
 
-# When set, only this one interface is used (manual mode).
-FIXED_CONNECTION: str | None = _explicit_conn
-AUTO_MODE: bool = _explicit_conn is None
-
-# CORS configuration
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:8001").split(",")
-
-# ---------------------------------------------------------------------------
-# Relay bridge configuration  (optional — mirrors telemetry to a relay server)
-# Set RELAY_URL + RELAY_BRIDGE_TOKEN to enable.  Leave blank for standalone use.
-# ---------------------------------------------------------------------------
-
-RELAY_URL: str | None          = os.getenv("RELAY_URL")            # wss://relay.example.com
-RELAY_BRIDGE_TOKEN: str | None = os.getenv("RELAY_BRIDGE_TOKEN")   # bridge-role JWT
-RELAY_CHANNEL: str             = os.getenv("RELAY_CHANNEL", "default")
-RELAY_DEVICE_NAME: str         = os.getenv("RELAY_DEVICE_NAME") or socket.gethostname()
-
-# Probe / scan tunables
-PROBE_TIMEOUT: float = 6.0    # heartbeat wait per candidate (probe)
-SCAN_INTERVAL: float = 8.0    # seconds between scan cycles
-STALE_TIMEOUT: float = 120.0  # remove vehicles silent for this long
+# Probe/scan tunables from config
+PROBE_TIMEOUT = config.connection.probe_timeout
+SCAN_INTERVAL = config.connection.scan_interval
+STALE_TIMEOUT = config.connection.stale_timeout
 
 # Flight-log storage directory
-LOGS_DIR: pathlib.Path = pathlib.Path("logs")
+LOGS_DIR = config.logs.directory
 
-# Candidate interfaces
-UDP_CANDIDATES = [
-    "udpin:0.0.0.0:14550",
-    "udpin:0.0.0.0:14551",
-    "udpin:0.0.0.0:18570",
-]
-TCP_CANDIDATES = [
-    "tcp:127.0.0.1:5760",
-    "tcp:127.0.0.1:5761",
-]
-SERIAL_BAUDS = [57600, 115200, 921600]
-FC_VIDS = {0x26AC, 0x0483, 0x3162, 0x10C4, 0x0403, 0x1546, 0x1209}
+# Relay bridge config
+RELAY_URL = config.relay.url
+RELAY_BRIDGE_TOKEN = config.relay.bridge_token
+RELAY_CHANNEL = config.relay.channel
+RELAY_DEVICE_NAME = config.relay.device_name
+
+# CORS configuration
+ALLOWED_ORIGINS = config.cors.allowed_origins
+
+# Broadcast rate
+BROADCAST_HZ = config.connection.broadcast_hz
+
+# Connection mode
+FIXED_CONNECTION = os.getenv("MAV_CONNECTION") or os.getenv("SERIAL_DEVICE")
+AUTO_MODE = FIXED_CONNECTION is None
+
+# Serial baud
+SERIAL_BAUD = config.connection.serial_baud
 
 
 def _is_serial(conn: str) -> bool:
@@ -645,14 +638,11 @@ app = FastAPI(title="GCS Telemetry Backend", lifespan=lifespan)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
-import os
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:8001,http://127.0.0.1:8001").split(",")
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_origins=config.cors.allowed_origins,
+    allow_methods=config.cors.allowed_methods,
+    allow_headers=config.cors.allowed_headers,
 )
 
 # ---------------------------------------------------------------------------
@@ -666,15 +656,7 @@ async def index():
 
 @app.get("/health")
 async def health():
-    return {
-        "status":        "ok",
-        "clients":       ws_manager.client_count,
-        "auto_mode":     AUTO_MODE,
-        "vehicles":      vm.vehicle_count(),
-        "links":         vm.link_count(),
-        "active_sysid":  vm.active_sysid,
-        "scan_status":   vm.scan_status,
-    }
+    return config.get_config_summary()
 
 
 @app.get("/ready")
@@ -703,14 +685,14 @@ async def post_connect(req: ConnectRequest):
     global AUTO_MODE, FIXED_CONNECTION
     conn_str = req.connection.strip()
     if conn_str.lower() == "auto":
-        AUTO_MODE        = True
+        AUTO_MODE = True
         FIXED_CONNECTION = None
-        vm.scan_status   = "Auto-scan requested…"
+        vm.scan_status = "Auto-scan requested…"
         log.info("MAVLink: switching to AUTO mode")
     else:
-        AUTO_MODE        = False
+        AUTO_MODE = False
         FIXED_CONNECTION = conn_str
-        vm.scan_status   = f"Connecting to {conn_str}…"
+        vm.scan_status = f"Connecting to {conn_str}…"
         log.info("MAVLink: manual connect to %s", conn_str)
     _reconnect_event.set()
     return {"result": "ok", "connection": conn_str, "auto": AUTO_MODE}
