@@ -777,6 +777,20 @@ def _send_command_long(command: int, params: list[float], sysid: int = 0) -> Non
         )
 
 
+# Pydantic models for command endpoints
+class TakeoffBody(BaseModel):
+    alt: float = 10.0
+
+
+class LandBody(BaseModel):
+    alt: float = 0.0
+
+
+class LoiterBody(BaseModel):
+    time: float = 10.0
+    alt: float = 0.0
+
+
 @app.post("/cmd/arm")
 async def cmd_arm():
     try:
@@ -1031,19 +1045,6 @@ async def cmd_set_mode(payload: dict):
         return {"result": "ok", "command": "set_mode", "mode": mode}
     except Exception as exc:
         return {"result": "error", "error": str(exc)}
-
-
-class TakeoffBody(BaseModel):
-    alt: float = 10.0
-
-
-class LandBody(BaseModel):
-    alt: float = 0.0
-
-
-class LoiterBody(BaseModel):
-    time: float = 10.0
-    alt: float = 0.0
 
 
 # — RC override (joystick / gamepad) ----------------------------------------
