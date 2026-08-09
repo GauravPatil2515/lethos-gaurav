@@ -8,12 +8,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from config import config
 from core.vehicle_manager import VehicleManager
 from chatgen import create_connection
+from security.auth import (
+    require_pilot,
+    require_mission_planner,
+    require_observer,
+    require_permission,
+    Permission,
+)
 
 # Global references
 vm: VehicleManager | None = None
@@ -36,7 +43,7 @@ class ConnectRequest(BaseModel):
 
 
 @router.post("/connect")
-async def post_connect(req: ConnectRequest):
+async def post_connect(req: ConnectRequest, user: dict = Depends(require_permission(Permission.CONNECTION_CONNECT))):
     """
     Open a new connection. Pass connection='auto' to switch to auto-scan.
     """
@@ -57,7 +64,7 @@ async def post_connect(req: ConnectRequest):
 
 
 @router.get("/vehicles")
-async def get_vehicles():
+async def get_vehicles(user: dict = Depends(require_permission(Permission.CONNECTION_SCAN))):
     """Return all tracked vehicles with summary info."""
     if vm is None:
         return {"active": None, "vehicles": {}}
@@ -69,7 +76,7 @@ async def get_vehicles():
 
 
 @router.post("/vehicles/{sysid}/select")
-async def select_vehicle(sysid: int):
+async def select_vehicle(sysid: int, user: dict = Depends(require_permission(Permission.CONNECTION_VEHICLE_SELECT))):
     """Select a vehicle as the active one for commands and telemetry."""
     if vm is None:
         raise HTTPException(status_code=503, detail="Vehicle manager not initialized")
@@ -80,7 +87,7 @@ async def select_vehicle(sysid: int):
 
 
 @router.get("/scan")
-async def get_scan_candidates():
+async def get_scan_candidates(user: dict = Depends(require_permission(Permission.CONNECTION_SCAN))):
     """Return available serial/USB/UDP/TCP candidates for manual connection."""
     from main import _get_serial_candidates
     if _app_loop is None:

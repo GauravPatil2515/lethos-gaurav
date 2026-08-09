@@ -54,6 +54,19 @@ try:
 except ImportError:
     _httpx = None
 
+# Rate limiting
+try:
+    from slowapi import Limiter, _rate_limit_exceeded_handler
+    from slowapi.util import get_remote_address
+    from slowapi.errors import RateLimitExceeded
+    _slowapi_available = True
+except ImportError:
+    _slowapi_available = False
+    Limiter = None
+    _rate_limit_exceeded_handler = None
+    get_remote_address = None
+    RateLimitExceeded = None
+
 # Import centralized config
 from config import config, validate_config, get_config_summary
 
@@ -63,7 +76,7 @@ from core.vehicle_manager import VehicleManager
 from core.relay_bridge import create_relay_bridge
 
 # Import API routers
-from api import commands, connections, video, logs
+from api import commands, connections, video, logs, auth
 
 # ---------------------------------------------------------------------------
 # Configuration constants (from config module)
@@ -101,12 +114,32 @@ def _is_serial(conn: str) -> bool:
     return not any(conn.lower().startswith(p) for p in ("udp", "tcp", "serial:", "auto"))
 
 
+# Structured logging setup
+import structlog
+
+structlog.configure(
+    processors=[
+        structlog.stdlib.filter_by_level,
+        structlog.stdlib.add_logger_name,
+        structlog.stdlib.add_log_level,
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+        structlog.processors.UnicodeDecoder(),
+        structlog.processors.JSONRenderer()
+    ],
+    context_class=dict,
+    logger_factory=structlog.stdlib.LoggerFactory(),
+    cache_logger_on_first_use=True,
+)
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
+    format="%(message)s",
     stream=sys.stdout,
 )
-log = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Global shared objects
@@ -419,7 +452,18 @@ async def lifespan(app: FastAPI):
 # FastAPI app
 # ---------------------------------------------------------------------------
 
+# Rate limiter (if available)
+if _slowapi_available:
+    limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute", "50/second"])
+else:
+    limiter = None
+    RateLimitExceeded = Exception  # type: ignore
+
 app = FastAPI(title="GCS Telemetry Backend", lifespan=lifespan)
+
+if _slowapi_available and limiter:
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -435,6 +479,7 @@ app.include_router(commands.router)
 app.include_router(connections.router)
 app.include_router(video.router)
 app.include_router(logs.router)
+app.include_router(auth.router)
 
 
 # ---------------------------------------------------------------------------
@@ -477,8 +522,27 @@ async def get_state():
 # WebSocket endpoint
 # ---------------------------------------------------------------------------
 
+from security.auth import verify_token, get_current_user
+from fastapi import Query, WebSocketException, status as ws_status
+
 @app.websocket("/ws/telemetry")
-async def telemetry_ws(websocket: WebSocket):
+async def telemetry_ws(websocket: WebSocket, token: str = Query(default=None)):
+    # Authenticate via query parameter (WebSocket can't use Authorization header easily)
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+    
+    if not token:
+        await websocket.close(code=ws_status.WS_1008_POLICY_VIOLATION, reason="Missing authentication token")
+        return
+    
+    try:
+        verify_token(token)
+    except Exception:
+        await websocket.close(code=ws_status.WS_1008_POLICY_VIOLATION, reason="Invalid authentication token")
+        return
+    
     await ws_manager.connect(websocket)
     try:
         while True:

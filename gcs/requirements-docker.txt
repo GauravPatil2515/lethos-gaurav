@@ -31,5 +31,8 @@ httpx==0.28.1
 # MQTT (optional, for armed state publishing)
 paho-mqtt==1.6.1
 
+# Rate limiting
+slowapi==0.1.10
+
 # Structured logging
 structlog==26.1.0

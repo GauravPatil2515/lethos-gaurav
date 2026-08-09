@@ -11,7 +11,7 @@ import time
 import struct
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -21,6 +21,11 @@ try:
 except ImportError:
     httpx = None
 
+from security.auth import (
+    require_observer,
+    require_permission,
+    Permission,
+)
 
 router = APIRouter(prefix="/video", tags=["video"])
 
@@ -35,20 +40,20 @@ class VideoConfigBody(BaseModel):
 
 
 @router.get("/config")
-async def video_get_config():
+async def video_get_config(user: dict = Depends(require_permission(Permission.VIDEO_CONFIG_GET))):
     """Return the current MJPEG source URL."""
     return {"url": _video_config["url"]}
 
 
 @router.post("/config")
-async def video_set_config(body: VideoConfigBody):
+async def video_set_config(body: VideoConfigBody, user: dict = Depends(require_permission(Permission.VIDEO_CONFIG_SET))):
     """Update the MJPEG source URL in memory."""
     _video_config["url"] = body.url.strip()
     return {"result": "ok", "url": _video_config["url"]}
 
 
 @router.get("/feed")
-async def video_feed():
+async def video_feed(user: dict = Depends(require_permission(Permission.VIDEO_FEED))):
     """
     Proxy an MJPEG stream from the configured VIDEO_URL.
 
@@ -89,7 +94,7 @@ async def video_feed():
 
 
 @router.get("/test-pattern")
-async def video_test_pattern(width: int = 640, height: int = 480, fps: int = 20):
+async def video_test_pattern(width: int = 640, height: int = 480, fps: int = 20, user: dict = Depends(require_permission(Permission.VIDEO_FEED))):
     """
     Generate a synthetic MJPEG test pattern (checkerboard + moving elements).
 

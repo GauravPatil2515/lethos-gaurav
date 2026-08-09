@@ -105,6 +105,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     },
     Role.OBSERVER: {
         Permission.VIDEO_FEED,
+        Permission.VIDEO_CONFIG_GET,
         Permission.LOGS_LIST, Permission.LOGS_DOWNLOAD,
         Permission.SYSTEM_HEALTH, Permission.SYSTEM_STATE, Permission.SYSTEM_TELEMETRY_WS,
     },

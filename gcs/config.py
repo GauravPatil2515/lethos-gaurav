@@ -36,8 +36,10 @@ def _env_float(key: str, default: float) -> float:
 
 def _env_bool(key: str, default: bool = False) -> bool:
     """Get environment variable as bool."""
-    val = os.getenv(key, "").lower()
-    return val in ("1", "true", "yes", "on")
+    val = os.getenv(key)
+    if val is None:
+        return default
+    return val.lower() in ("1", "true", "yes", "on")
 
 
 @dataclass
