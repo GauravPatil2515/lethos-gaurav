@@ -55,6 +55,7 @@ _users_db = {}
 
 def _init_default_users():
     """Initialize default users for development."""
+    import bcrypt
     default_users = {
         "admin": {"password": "admin123", "role": "admin"},
         "pilot": {"password": "pilot123", "role": "pilot"},
@@ -64,7 +65,7 @@ def _init_default_users():
     for username, info in default_users.items():
         if username not in _users_db:
             _users_db[username] = {
-                "password_hash": pwd_context.hash(info["password"]),
+                "password_hash": bcrypt.hashpw(info["password"].encode(), bcrypt.gensalt()).decode(),
                 "role": info["role"]
             }
 
@@ -75,7 +76,11 @@ _init_default_users()
 
 def _verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify a plain password against a hash."""
-    return pwd_context.verify(plain_password, hashed_password)
+    import bcrypt
+    try:
+        return bcrypt.checkpw(plain_password.encode(), hashed_password.encode())
+    except Exception:
+        return False
 
 
 def _get_user(username: str) -> dict | None:
@@ -85,6 +90,7 @@ def _get_user(username: str) -> dict | None:
 
 def _create_user(username: str, password: str, role: str) -> dict:
     """Create a new user."""
+    import bcrypt
     if username in _users_db:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -98,7 +104,7 @@ def _create_user(username: str, password: str, role: str) -> dict:
             detail=f"Invalid role: {role}. Valid roles: {[r.value for r in Role]}"
         )
     _users_db[username] = {
-        "password_hash": pwd_context.hash(password),
+        "password_hash": bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode(),
         "role": role
     }
     return {"username": username, "role": role}
