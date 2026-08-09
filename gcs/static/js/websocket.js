@@ -7,6 +7,7 @@
    ═══════════════════════════════════════════════════════════════════════ */
 
 import { WS_URL, RELAY_URL, RELAY_TOKEN } from './config.js';
+import { getToken } from './auth.js';
 import { store } from './store.js';
 
 /**
@@ -64,9 +65,17 @@ export function connect() {
   if (socket && (socket.readyState === WebSocket.OPEN ||
                  socket.readyState === WebSocket.CONNECTING)) return;
 
+  const token = RELAY_MODE ? RELAY_TOKEN : getToken();
+  
+  if (!token) {
+    console.warn('[WS] No auth token available — WebSocket will fail');
+    _onStatus('error');
+    return;
+  }
+
   const url = RELAY_MODE
     ? `${RELAY_URL.replace(/\/$/, '')}/ws/gcs?token=${encodeURIComponent(RELAY_TOKEN)}`
-    : WS_URL;
+    : `${WS_URL}?token=${encodeURIComponent(token)}`;
 
   socket = new WebSocket(url);
 
@@ -120,6 +129,22 @@ export function connect() {
 // Unified command API
 // ---------------------------------------------------------------------------
 
+/** Build fetch options with auth header */
+function _fetchOptions(body = null) {
+  const token = getToken();
+  const opts = { 
+    method: 'POST', 
+    headers: { 'Content-Type': 'application/json' } 
+  };
+  if (token) {
+    opts.headers['Authorization'] = `Bearer ${token}`;
+  }
+  if (body !== null && body !== undefined) {
+    opts.body = JSON.stringify(body);
+  }
+  return opts;
+}
+
 /**
  * Send a command to the vehicle — works in both local and relay mode.
  *
@@ -132,13 +157,8 @@ export function connect() {
  */
 export function sendCommand(endpoint, body = null) {
   if (!RELAY_MODE) {
-    // Local backend — standard HTTP POST
-    const opts = { method: 'POST', headers: {} };
-    if (body !== null && body !== undefined) {
-      opts.body    = JSON.stringify(body);
-      opts.headers['Content-Type'] = 'application/json';
-    }
-    return fetch(endpoint, opts).then(r => r.json());
+    // Local backend — standard HTTP POST with auth
+    return fetch(endpoint, _fetchOptions(body)).then(r => r.json());
   }
 
   // Relay mode — send through the live WebSocket, wait for ack

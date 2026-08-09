@@ -4,13 +4,14 @@
 
 // Cesium Ion access token — get yours free at https://ion.cesium.com/signup
 // Replace this placeholder with your actual token
-export const CESIUM_ION_TOKEN = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiIyODI3NzQ4Mi0wYWRiLTQxZTktODZlNS03OGY4ODQ1NDFlN2QiLCJpZCI6MzkyNzA1LCJpYXQiOjE3NzE2NzA0MDl9.FRJIo900tcp7CxDkJFQMDHu-kTsezIrDPQ0JGRFFLjk';
+export const CESIUM_ION_TOKEN = import.meta.env?.VITE_CESIUM_ION_TOKEN || 'YOUR_CESIUM_ION_TOKEN';
 
 // WebSocket URL (auto-detects current host)
-export const WS_URL = `ws://127.0.0.1:8000/ws/telemetry`;
+const _wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+export const WS_URL = `${_wsProto}//${window.location.host}/ws/telemetry`;
 
 // API base (empty = same origin)
-export const API_BASE = 'http://127.0.0.1:8000';
+export const API_BASE = `${window.location.protocol}//${window.location.host}`;
 
 // Map configuration
 export const MAP = {

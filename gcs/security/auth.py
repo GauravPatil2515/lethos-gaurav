@@ -11,9 +11,11 @@ from enum import Enum
 from typing import Any
 
 from jose import JWTError, jwt
-from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
+
+# Direct bcrypt import — passlib 1.7.4 is incompatible with bcrypt 5.0+
+import bcrypt as _bcrypt
 
 # Load secret from environment; generate a random one for dev, fail in production
 SECRET_KEY = os.environ.get("GCS_JWT_SECRET")
@@ -23,9 +25,20 @@ if not SECRET_KEY:
     SECRET_KEY = secrets.token_hex(32)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/token")
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
+
+def hash_password(password: str) -> str:
+    """Hash a password using bcrypt."""
+    return _bcrypt.hashpw(password.encode("utf-8"), _bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """Verify a password against its bcrypt hash."""
+    try:
+        return _bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+    except Exception:
+        return False
 
 
 class Role(str, Enum):
@@ -106,6 +119,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
     Role.OBSERVER: {
         Permission.VIDEO_FEED,
         Permission.VIDEO_CONFIG_GET,
+        Permission.CONNECTION_SCAN,
         Permission.LOGS_LIST, Permission.LOGS_DOWNLOAD,
         Permission.SYSTEM_HEALTH, Permission.SYSTEM_STATE, Permission.SYSTEM_TELEMETRY_WS,
     },

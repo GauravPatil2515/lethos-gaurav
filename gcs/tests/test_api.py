@@ -36,16 +36,23 @@ def client():
 
 
 @pytest.fixture
-def auth_headers():
-    """Headers with admin token for authenticated requests."""
-    token = create_test_token(Role.ADMIN)
+def pilot_headers():
+    """Headers with pilot token for authenticated requests."""
+    token = create_test_token(Role.PILOT)
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
-def pilot_headers():
-    """Headers with pilot token for authenticated requests."""
-    token = create_test_token(Role.PILOT)
+def observer_headers():
+    """Headers with observer token for authenticated requests."""
+    token = create_test_token(Role.OBSERVER)
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def admin_headers():
+    """Headers with admin token for authenticated requests."""
+    token = create_test_token(Role.ADMIN)
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -157,33 +164,33 @@ class TestCommandEndpoints:
 class TestConnectionEndpoints:
     """Test connection management endpoints."""
 
-    def test_connect_auto(self, client):
+    def test_connect_auto(self, client, pilot_headers):
         """POST /connection/connect with 'auto' should enable auto-scan."""
-        response = client.post("/connection/connect", json={"connection": "auto"})
+        response = client.post("/connection/connect", json={"connection": "auto"}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "ok"
         assert data["auto"] is True
 
-    def test_connect_manual(self, client):
+    def test_connect_manual(self, client, pilot_headers):
         """POST /connection/connect with specific connection string."""
-        response = client.post("/connection/connect", json={"connection": "udpin:0.0.0.0:14550"})
+        response = client.post("/connection/connect", json={"connection": "udpin:0.0.0.0:14550"}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "ok"
         assert data["auto"] is False
 
-    def test_get_vehicles(self, client):
+    def test_get_vehicles(self, client, pilot_headers):
         """GET /connection/vehicles should return empty list when no vehicles."""
-        response = client.get("/connection/vehicles")
+        response = client.get("/connection/vehicles", headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert "active" in data
         assert "vehicles" in data
 
-    def test_scan_candidates(self, client):
+    def test_scan_candidates(self, client, pilot_headers):
         """GET /connection/scan should return available candidates."""
-        response = client.get("/connection/scan")
+        response = client.get("/connection/scan", headers=pilot_headers)
         # Returns 503 if app loop not initialized (expected in test mode)
         assert response.status_code in (200, 503)
         if response.status_code == 200:
@@ -199,26 +206,26 @@ class TestConnectionEndpoints:
 class TestVideoEndpoints:
     """Test video feed endpoints."""
 
-    def test_video_config_get(self, client):
+    def test_video_config_get(self, client, observer_headers):
         """GET /video/config should return current config."""
-        response = client.get("/video/config")
+        response = client.get("/video/config", headers=observer_headers)
         assert response.status_code == 200
         data = response.json()
         assert "url" in data
 
-    def test_video_config_post(self, client):
+    def test_video_config_post(self, client, pilot_headers):
         """POST /video/config should update URL."""
-        response = client.post("/video/config", json={"url": "http://test:8080/stream"})
+        response = client.post("/video/config", json={"url": "http://test:8080/stream"}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "ok"
         assert data["url"] == "http://test:8080/stream"
 
-    def test_video_feed_no_config(self, client):
+    def test_video_feed_no_config(self, client, observer_headers, pilot_headers):
         """GET /video/feed should return 503 when no URL configured."""
         # Reset config first
-        client.post("/video/config", json={"url": ""})
-        response = client.get("/video/feed")
+        client.post("/video/config", json={"url": ""}, headers=pilot_headers)
+        response = client.get("/video/feed", headers=observer_headers)
         assert response.status_code == 503
         data = response.json()
         assert "No video source configured" in data["detail"]
@@ -260,9 +267,85 @@ class TestSecurity:
 
     def test_no_wildcard_cors(self, client):
         """Test that CORS doesn't allow wildcard origins in production config."""
-        # The config should use specific origins
         from config import config
         assert "*" not in config.cors.allowed_origins
+
+
+class TestAuthEndpoints:
+    """Test authentication endpoints."""
+
+    def test_login_pilot(self, client):
+        """POST /auth/token with pilot credentials should return token."""
+        response = client.post("/auth/token", json={"username": "pilot", "password": "pilot123"})
+        assert response.status_code == 200
+        data = response.json()
+        assert "access_token" in data
+        assert data["token_type"] == "bearer"
+        assert data["role"] == "pilot"
+
+    def test_login_admin(self, client):
+        """POST /auth/token with admin credentials should return admin token."""
+        response = client.post("/auth/token", json={"username": "admin", "password": "admin123"})
+        assert response.status_code == 200
+        data = response.json()
+        assert data["role"] == "admin"
+
+    def test_login_invalid_credentials(self, client):
+        """POST /auth/token with wrong password should return 401."""
+        response = client.post("/auth/token", json={"username": "pilot", "password": "wrong"})
+        assert response.status_code == 401
+        assert "Incorrect username or password" in response.json()["detail"]
+
+    def test_login_nonexistent_user(self, client):
+        """POST /auth/token with nonexistent user should return 401."""
+        response = client.post("/auth/token", json={"username": "hacker", "password": "hacker123"})
+        assert response.status_code == 401
+
+    def test_get_me_authenticated(self, client, pilot_headers):
+        """GET /auth/me with valid token should return user info."""
+        response = client.get("/auth/me", headers=pilot_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert "username" in data
+        assert "role" in data
+
+    def test_get_me_unauthenticated(self, client):
+        """GET /auth/me without token should return 401."""
+        response = client.get("/auth/me")
+        assert response.status_code == 401
+
+    def test_refresh_token(self, client, pilot_headers):
+        """POST /auth/refresh with valid token should return new token."""
+        response = client.post("/auth/refresh", headers=pilot_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert "access_token" in data
+        assert data["token_type"] == "bearer"
+
+    def test_create_user_admin_only(self, client, pilot_headers):
+        """POST /auth/users as pilot should return 403."""
+        response = client.post("/auth/users", json={
+            "username": "newuser", "password": "test123", "role": "observer"
+        }, headers=pilot_headers)
+        assert response.status_code == 403
+
+    def test_create_user_admin(self, client, admin_headers):
+        """POST /auth/users as admin should create new user."""
+        response = client.post("/auth/users", json={
+            "username": "newuser", "password": "test123", "role": "observer"
+        }, headers=admin_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["username"] == "newuser"
+        assert data["role"] == "observer"
+
+    def test_list_users_admin(self, client, admin_headers):
+        """GET /auth/users as admin should list all users."""
+        response = client.get("/auth/users", headers=admin_headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) > 0
 
 
 if __name__ == "__main__":

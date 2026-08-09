@@ -1,9 +1,10 @@
-/* ═══════════════════════════════════════════════════════════════════════
+/* ══════════════════════════════════════════════════════════════════════
    Command Handlers — wire control buttons to backend REST endpoints
-   ═══════════════════════════════════════════════════════════════════════ */
+   ═════════════════════════════════════════════════════════════════════ */
 
 import { API_BASE } from './config.js';
 import { sendCommand, RELAY_MODE } from './websocket.js';
+import { getToken } from './auth.js';
 
 const $ = id => document.getElementById(id);
 
@@ -16,6 +17,9 @@ async function sendCmd(path, body = null) {
       if (json?.result === 'ok') {
         status.textContent = `OK: ${json.command ?? ''}`;
         status.style.color = 'var(--green)';
+      } else if (json?.detail) {
+        status.textContent = `ERR: ${json.detail}`;
+        status.style.color = 'var(--red)';
       } else {
         status.textContent = `ERR: ${json.error ?? JSON.stringify(json)}`;
         status.style.color = 'var(--red)';
