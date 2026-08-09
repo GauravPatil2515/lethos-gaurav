@@ -60,6 +60,7 @@ from config import config, validate_config, get_config_summary
 # Import core modules
 from core.connection_manager import ConnectionManager
 from core.vehicle_manager import VehicleManager
+from core.relay_bridge import create_relay_bridge
 
 # Import API routers
 from api import commands, connections, video, logs
@@ -357,204 +358,6 @@ async def _connector_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Relay bridge — command executor + upstream WebSocket loop
-# ---------------------------------------------------------------------------
-
-async def _execute_relay_command(endpoint: str, body: dict) -> dict:
-    """
-    Execute a MAVLink command received from a remote relay operator.
-    Returns a result dict identical to the local REST command endpoints.
-    """
-    endpoint = endpoint.strip().rstrip("/")
-    try:
-        if endpoint == "/cmd/arm":
-            await commands._send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [1])
-            return {"result": "ok", "command": "arm"}
-
-        elif endpoint == "/cmd/disarm":
-            await commands._send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [0])
-            return {"result": "ok", "command": "disarm"}
-
-        elif endpoint == "/cmd/rtl":
-            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, [])
-            return {"result": "ok", "command": "rtl"}
-
-        elif endpoint == "/cmd/takeoff":
-            alt = float(body.get("alt", 10.0))
-            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, alt])
-            return {"result": "ok", "command": "takeoff", "alt": alt}
-
-        elif endpoint == "/cmd/land":
-            alt = float(body.get("alt", 0.0))
-            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_LAND, [0, 0, 0, 0, 0, 0, alt])
-            return {"result": "ok", "command": "land", "alt": alt}
-
-        elif endpoint == "/cmd/loiter":
-            t   = float(body.get("time", 10.0))
-            alt = float(body.get("alt",  0.0))
-            await commands._send_command_long(mavutil.mavlink.MAV_CMD_NAV_LOITER_TIME, [t, 0, 0, 0, 0, 0, alt])
-            return {"result": "ok", "command": "loiter", "time": t, "alt": alt}
-
-        elif endpoint == "/cmd/mission":
-            return {"result": "error", "error": "Mission upload via relay is not supported yet"}
-
-        elif endpoint == "/cmd/guided_goto":
-            conn, ts, tc = commands._conn_targets()
-            if conn is None:
-                raise RuntimeError("No active MAVLink connection")
-            lat = float(body.get("lat", 0))
-            lon = float(body.get("lon", 0))
-            alt = float(body.get("alt", 10.0))
-            async with commands._cmd_lock:
-                conn.mav.set_position_target_global_int_send(
-                    0,
-                    int(ts), int(tc),
-                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
-                    0b0000111111111000,
-                    int(lat * 1e7),
-                    int(lon * 1e7),
-                    alt,
-                    0, 0, 0,
-                    0, 0, 0,
-                    0, 0
-                )
-            return {"result": "ok", "command": "guided_goto", "lat": lat, "lon": lon, "alt": alt}
-
-        elif endpoint == "/cmd/set_mode":
-            conn, ts, tc = commands._conn_targets()
-            if conn is None:
-                raise RuntimeError("No active MAVLink connection")
-            mode = body.get("mode", "GUIDED")
-            async with commands._cmd_lock:
-                if isinstance(mode, int):
-                    conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode)
-                else:
-                    mode_map = conn.mode_mapping()
-                    if mode_map and mode.upper() in mode_map:
-                        mode_id = mode_map[mode.upper()]
-                        conn.mav.set_mode_send(int(ts), mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
-                    else:
-                        conn.mav.command_long_send(
-                            int(ts), int(tc),
-                            mavutil.mavlink.MAV_CMD_DO_SET_MODE, 0,
-                            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                            0, 0, 0, 0, 0, 0
-                        )
-            return {"result": "ok", "command": "set_mode", "mode": mode}
-
-        else:
-            return {"result": "error", "error": f"Unknown endpoint: {endpoint!r}"}
-
-    except RuntimeError as exc:
-        return {"result": "error", "error": str(exc)}
-    except Exception as exc:
-        log.error("Relay command error (%s): %s", endpoint, exc)
-        return {"result": "error", "error": str(exc)}
-
-
-async def _relay_bridge_loop() -> None:
-    """
-    Bridge mode: maintain an upstream WebSocket to the relay server.
-
-    - Pushes full telemetry at BROADCAST_HZ to remote clients.
-    - Receives command messages, executes them locally, replies with command_ack.
-    - Reconnects with exponential back-off on disconnect.
-    """
-    if not RELAY_URL or not RELAY_BRIDGE_TOKEN:
-        return
-    if _websockets is None:
-        log.error("Relay bridge: 'websockets' package is not installed — bridge disabled")
-        return
-
-    url = f"{RELAY_URL.rstrip('/')}/ws/bridge"
-    _bridge_headers = {"Authorization": f"Bearer {RELAY_BRIDGE_TOKEN}"}
-    log.info("Relay bridge enabled  relay=%s  channel=%s  device=%s",
-             RELAY_URL, RELAY_CHANNEL, RELAY_DEVICE_NAME)
-
-    backoff     = 1.0
-    MAX_BACKOFF = 60.0
-
-    _assigned_bridge_id: list[str] = [""]
-
-    while True:
-        try:
-            async with _websockets.connect(
-                url,
-                additional_headers = _bridge_headers,
-                ping_interval  = 20,
-                ping_timeout   = 15,
-                max_size       = 4 * 1024 * 1024,   # 4 MB
-            ) as ws:
-                log.info("Relay bridge connected  channel=%s  device=%s",
-                         RELAY_CHANNEL, RELAY_DEVICE_NAME)
-                backoff = 1.0  # reset on success
-
-                # Send hello immediately so the server knows our device name.
-                await ws.send(json.dumps({
-                    "type":        "hello",
-                    "device_name": RELAY_DEVICE_NAME,
-                }))
-
-                # ── Telemetry sender sub-task ─────────────────────────────
-                async def _sender() -> None:
-                    interval = 1.0 / BROADCAST_HZ
-                    while True:
-                        payload = vm.get_broadcast_payload()
-                        await ws.send(json.dumps({"type": "telemetry", "payload": payload}))
-                        await asyncio.sleep(interval)
-
-                sender_task = asyncio.create_task(_sender())
-
-                # ── Command receiver ──────────────────────────────────────
-                try:
-                    async for raw in ws:
-                        try:
-                            msg = json.loads(raw)
-                        except (json.JSONDecodeError, TypeError):
-                            continue
-
-                        mtype = msg.get("type")
-
-                        if mtype == "welcome":
-                            _assigned_bridge_id[0] = msg.get("bridge_id", "")
-                            log.info("Relay welcome  bridge_id=%s  device=%s",
-                                     _assigned_bridge_id[0][:8], msg.get("device_name"))
-
-                        elif mtype == "command":
-                            endpoint: str = msg.get("endpoint") or ""
-                            body:     dict = msg.get("body") or {}
-                            mid:      str  = msg.get("mid") or ""
-                            log.info("Relay cmd: %s  mid=%s", endpoint, mid[:8] if mid else "?")
-                            result = await _execute_relay_command(endpoint, body)
-                            await ws.send(json.dumps({
-                                "type":   "command_ack",
-                                "mid":    mid,
-                                "result": result,
-                            }))
-
-                        elif mtype == "ping":
-                            await ws.send(json.dumps({"type": "pong"}))
-
-                except Exception as exc:
-                    log.warning("Relay bridge receive error: %s", exc)
-                finally:
-                    sender_task.cancel()
-                    try:
-                        await sender_task
-                    except asyncio.CancelledError:
-                        pass
-
-        except asyncio.CancelledError:
-            log.info("Relay bridge loop cancelled — shutting down")
-            return
-        except Exception as exc:
-            log.warning("Relay bridge disconnected: %s  — retry in %.0f s", exc, backoff)
-
-        await asyncio.sleep(backoff)
-        backoff = min(backoff * 2, MAX_BACKOFF)
-
-
-# ---------------------------------------------------------------------------
 # Environment validation
 # ---------------------------------------------------------------------------
 
@@ -587,7 +390,7 @@ async def lifespan(app: FastAPI):
 
     broadcast_task = asyncio.create_task(_broadcast_loop())
     connector_task = asyncio.create_task(_connector_loop())
-    relay_task     = asyncio.create_task(_relay_bridge_loop()) if RELAY_URL else None
+    relay_bridge = await create_relay_bridge(vm, ws_manager) if RELAY_URL else None
 
     log.info("GCS backend started — mode: %s",
              "AUTO" if AUTO_MODE else FIXED_CONNECTION)
@@ -598,13 +401,13 @@ async def lifespan(app: FastAPI):
 
     connector_task.cancel()
     broadcast_task.cancel()
-    if relay_task:
-        relay_task.cancel()
+    if relay_bridge:
+        await relay_bridge.stop()
     # Cancel all link tasks
     for t in _link_tasks.values():
         t.cancel()
     vm.close_all()
-    for t in filter(None, (connector_task, broadcast_task, relay_task)):
+    for t in filter(None, (connector_task, broadcast_task)):
         try:
             await t
         except asyncio.CancelledError:
@@ -640,6 +443,11 @@ app.include_router(logs.router)
 
 @app.get("/", include_in_schema=False)
 async def index():
+    return FileResponse("static/landing.html")
+
+
+@app.get("/gcs", include_in_schema=False)
+async def gcs_interface():
     return FileResponse("static/index.html")
 
 
