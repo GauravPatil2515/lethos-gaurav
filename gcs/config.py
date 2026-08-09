@@ -82,7 +82,7 @@ class RelayConfig:
 @dataclass(frozen=True)
 class CorsConfig:
     """CORS configuration."""
-    allowed_origins: list[str] = field(default_factory=lambda: _env("ALLOWED_ORIGINS", "http://localhost:8001,http://127.0.0.1:8001").split(","))
+    allowed_origins: list[str] = field(default_factory=lambda: _env("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000,http://localhost:8001,http://127.0.0.1:8001").split(","))
     allowed_methods: list[str] = field(default_factory=lambda: ["GET", "POST", "DELETE"])
     allowed_headers: list[str] = field(default_factory=lambda: ["Authorization", "Content-Type"])
 
@@ -94,6 +94,10 @@ class SecurityConfig:
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     bcrypt_rounds: int = 12
+    # MAVLink 2 signing
+    mavlink_signing_key: str | None = field(default_factory=lambda: _env("MAVLINK_SIGNING_KEY"))
+    mavlink_sign_outgoing: bool = field(default_factory=lambda: _env_bool("MAVLINK_SIGN_OUTGOING", True))
+    mavlink_allow_unsigned: bool = field(default_factory=lambda: _env_bool("MAVLINK_ALLOW_UNSIGNED", False))
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,18 @@ class VpsConfig:
     home_lat: float = field(default_factory=lambda: _env_float("HOME_LAT", 0.0))
     home_lon: float = field(default_factory=lambda: _env_float("HOME_LON", 0.0))
     enabled: bool = field(default_factory=lambda: _env_bool("VPS_ENABLED", False))
+
+
+@dataclass(frozen=True)
+class MqttConfig:
+    """MQTT configuration for publishing vehicle state."""
+    broker: str = field(default_factory=lambda: _env("MQTT_BROKER", "localhost"))
+    port: int = field(default_factory=lambda: _env_int("MQTT_PORT", 1883))
+    username: str | None = field(default_factory=lambda: _env("MQTT_USERNAME") or None)
+    password: str | None = field(default_factory=lambda: _env("MQTT_PASSWORD") or None)
+    topic_prefix: str = field(default_factory=lambda: _env("MQTT_TOPIC_PREFIX", "vehicles"))
+    publish_armed: bool = field(default_factory=lambda: _env_bool("MQTT_PUBLISH_ARMED", True))
+    keepalive: int = field(default_factory=lambda: _env_int("MQTT_KEEPALIVE", 60))
 
 
 @dataclass(frozen=True)
@@ -137,6 +153,7 @@ class AppConfig:
     video: VideoConfig = field(default_factory=VideoConfig)
     vps: VpsConfig = field(default_factory=VpsConfig)
     logs: LogsConfig = field(default_factory=LogsConfig)
+    mqtt: MqttConfig = field(default_factory=MqttConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     
     # Environment
@@ -181,4 +198,5 @@ def get_config_summary() -> dict[str, Any]:
         "vps_enabled": config.vps.enabled,
         "cors_origins": config.cors.allowed_origins,
         "logs_dir": str(config.logs.directory),
+        "mqtt_enabled": bool(config.mqtt.broker and config.mqtt.broker.strip()),
     }

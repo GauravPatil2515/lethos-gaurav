@@ -432,8 +432,24 @@ class UAVParser:
 
 def create_connection(device: str = "udpin:0.0.0.0:14550", baud: int = 57600,
                       heartbeat_timeout: float = 10.0) -> mavutil.mavfile:
+    from config import config
+    
     allow_no_heartbeat = os.getenv("ALLOW_NO_HEARTBEAT", "0") == "1"
     conn = mavutil.mavlink_connection(device, baud=baud)
+    
+    # Enable MAVLink 2 signing if key is configured
+    signing_key = config.security.mavlink_signing_key
+    if signing_key:
+        try:
+            conn.setup_signing(
+                secret_key=signing_key.encode() if isinstance(signing_key, str) else signing_key,
+                sign_outgoing=config.security.mavlink_sign_outgoing,
+                allow_unsigned_callback=lambda: config.security.mavlink_allow_unsigned,
+            )
+            log.info("MAVLink 2 signing enabled for %s", device)
+        except Exception as exc:
+            log.warning("Failed to enable MAVLink signing: %s", exc)
+    
     hb = conn.wait_heartbeat(timeout=heartbeat_timeout)
     if hb is None:
         if allow_no_heartbeat:
