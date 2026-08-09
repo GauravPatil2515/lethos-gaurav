@@ -12,3 +12,24 @@ pyserial==3.5
 
 # Pydantic (FastAPI dep)
 pydantic==2.12.5
+pydantic-settings==2.13.0
+
+# WebSockets
+websockets==16.0
+
+# Crypto / Auth
+python-jose==3.5.0
+passlib==1.7.4
+bcrypt==5.0.0
+
+# YAML config
+PyYAML==6.0.3
+
+# HTTP client for video proxy
+httpx==0.28.1
+
+# MQTT (optional, for armed state publishing)
+paho-mqtt==1.6.1
+
+# Structured logging
+structlog==26.1.0
