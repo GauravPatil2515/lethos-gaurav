@@ -2,12 +2,19 @@
 Command API endpoints for MAVLink vehicle control.
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from pymavlink import mavutil
 
 from core.vehicle_manager import VehicleManager
 from config import config
+from security.auth import (
+    require_pilot,
+    require_mission_planner,
+    require_observer,
+    require_permission,
+    Permission,
+)
 
 router = APIRouter(prefix="/cmd", tags=["commands"])
 
@@ -97,7 +104,7 @@ def _wait_for_ack(msg_types: list[str], timeout: float = 5.0):
 
 
 @router.post("/arm")
-async def cmd_arm():
+async def cmd_arm(user: dict = Depends(require_permission(Permission.VEHICLE_ARM))):
     try:
         _send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [1])
         return {"result": "ok", "command": "arm"}
@@ -106,7 +113,7 @@ async def cmd_arm():
 
 
 @router.post("/disarm")
-async def cmd_disarm():
+async def cmd_disarm(user: dict = Depends(require_permission(Permission.VEHICLE_DISARM))):
     try:
         _send_command_long(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, [0])
         return {"result": "ok", "command": "disarm"}
@@ -115,7 +122,7 @@ async def cmd_disarm():
 
 
 @router.post("/takeoff")
-async def cmd_takeoff(payload: TakeoffBody = TakeoffBody()):
+async def cmd_takeoff(payload: TakeoffBody = TakeoffBody(), user: dict = Depends(require_permission(Permission.VEHICLE_TAKEOFF))):
     try:
         _send_command_long(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, [0, 0, 0, 0, 0, 0, payload.alt])
         return {"result": "ok", "command": "takeoff", "alt": payload.alt}
@@ -124,7 +131,7 @@ async def cmd_takeoff(payload: TakeoffBody = TakeoffBody()):
 
 
 @router.post("/land")
-async def cmd_land(payload: LandBody = LandBody()):
+async def cmd_land(payload: LandBody = LandBody(), user: dict = Depends(require_permission(Permission.VEHICLE_LAND))):
     try:
         _send_command_long(mavutil.mavlink.MAV_CMD_NAV_LAND, [0, 0, 0, 0, 0, 0, payload.alt])
         return {"result": "ok", "command": "land", "alt": payload.alt}
@@ -133,7 +140,7 @@ async def cmd_land(payload: LandBody = LandBody()):
 
 
 @router.post("/rtl")
-async def cmd_rtl():
+async def cmd_rtl(user: dict = Depends(require_permission(Permission.VEHICLE_RTL))):
     try:
         _send_command_long(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, [])
         return {"result": "ok", "command": "rtl"}
@@ -142,7 +149,7 @@ async def cmd_rtl():
 
 
 @router.post("/loiter")
-async def cmd_loiter(payload: LoiterBody = LoiterBody()):
+async def cmd_loiter(payload: LoiterBody = LoiterBody(), user: dict = Depends(require_permission(Permission.VEHICLE_LOITER))):
     try:
         _send_command_long(mavutil.mavlink.MAV_CMD_NAV_LOITER_TIME, [payload.time, 0, 0, 0, 0, 0, payload.alt])
         return {"result": "ok", "command": "loiter", "time": payload.time, "alt": payload.alt}
@@ -151,7 +158,7 @@ async def cmd_loiter(payload: LoiterBody = LoiterBody()):
 
 
 @router.post("/guided_goto")
-async def cmd_guided_goto(payload: GuidedGotoBody):
+async def cmd_guided_goto(payload: GuidedGotoBody, user: dict = Depends(require_permission(Permission.VEHICLE_GUIDED_GOTO))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -175,7 +182,7 @@ async def cmd_guided_goto(payload: GuidedGotoBody):
 
 
 @router.post("/set_mode")
-async def cmd_set_mode(payload: SetModeBody):
+async def cmd_set_mode(payload: SetModeBody, user: dict = Depends(require_permission(Permission.VEHICLE_SET_MODE))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -204,7 +211,7 @@ async def cmd_set_mode(payload: SetModeBody):
 
 
 @router.post("/rc_override")
-async def cmd_rc_override(body: RcOverrideBody):
+async def cmd_rc_override(body: RcOverrideBody, user: dict = Depends(require_permission(Permission.VEHICLE_RC_OVERRIDE))):
     def _send():
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -227,7 +234,7 @@ async def cmd_rc_override(body: RcOverrideBody):
 
 # Mission endpoints
 @router.post("/mission")
-async def cmd_mission(payload: MissionBody):
+async def cmd_mission(payload: MissionBody, user: dict = Depends(require_permission(Permission.VEHICLE_MISSION_UPLOAD))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -299,7 +306,7 @@ def _upload_mission_blocking(conn, ts: int, tc: int, waypoints: list[dict]) -> d
 
 
 @router.get("/mission/download")
-async def mission_download():
+async def mission_download(user: dict = Depends(require_permission(Permission.VEHICLE_MISSION_DOWNLOAD))):
     try:
         _, ts, tc = _conn_targets()
         if ts == 0:
@@ -356,7 +363,7 @@ def _download_mission_blocking(ts: int, tc: int) -> dict:
 
 # Parameter endpoints
 @router.get("/params")
-async def get_params():
+async def get_params(user: dict = Depends(require_permission(Permission.VEHICLE_PARAM_GET))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -404,7 +411,7 @@ async def get_params():
 
 
 @router.post("/set_param")
-async def cmd_set_param(body: SetParamBody):
+async def cmd_set_param(body: SetParamBody, user: dict = Depends(require_permission(Permission.VEHICLE_PARAM_SET))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -439,7 +446,7 @@ async def cmd_set_param(body: SetParamBody):
 
 # Calibration endpoint
 @router.post("/calibrate")
-async def cmd_calibrate(body: CalibrateBody):
+async def cmd_calibrate(body: CalibrateBody, user: dict = Depends(require_permission(Permission.VEHICLE_CALIBRATE))):
     try:
         cal_type = body.type.lower()
         param_map = {
@@ -462,7 +469,7 @@ async def cmd_calibrate(body: CalibrateBody):
 
 # Fence endpoints
 @router.post("/fence/upload")
-async def fence_upload(payload: dict):
+async def fence_upload(payload: dict, user: dict = Depends(require_permission(Permission.VEHICLE_FENCE_UPLOAD))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -529,7 +536,7 @@ async def fence_upload(payload: dict):
 
 
 @router.get("/fence/download")
-async def fence_download():
+async def fence_download(user: dict = Depends(require_permission(Permission.VEHICLE_MISSION_DOWNLOAD))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -574,7 +581,7 @@ async def fence_download():
 
 # Rally endpoints
 @router.post("/rally/upload")
-async def rally_upload(payload: dict):
+async def rally_upload(payload: dict, user: dict = Depends(require_permission(Permission.VEHICLE_MISSION_UPLOAD))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:
@@ -624,7 +631,7 @@ async def rally_upload(payload: dict):
 
 
 @router.get("/rally/download")
-async def rally_download():
+async def rally_download(user: dict = Depends(require_permission(Permission.VEHICLE_MISSION_DOWNLOAD))):
     try:
         conn, ts, tc = _conn_targets()
         if conn is None:

@@ -6,6 +6,8 @@ Tests the FastAPI endpoints using the test client.
 
 import pytest
 from fastapi.testclient import TestClient
+from jose import jwt
+from datetime import datetime, timedelta, timezone
 
 # Set test environment before importing main
 import os
@@ -14,12 +16,37 @@ os.environ["GCS_JWT_SECRET"] = "test-secret-key-for-testing-only-32chars"
 os.environ["VIDEO_URL"] = ""
 
 from main import app
+from security.auth import SECRET_KEY, ALGORITHM, Role
+
+
+def create_test_token(role: Role = Role.ADMIN, user_id: str = "test-user") -> str:
+    """Create a test JWT token with specified role."""
+    payload = {
+        "sub": user_id,
+        "role": role.value,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=1)
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
 @pytest.fixture
 def client():
     """Create a test client for the FastAPI app."""
     return TestClient(app)
+
+
+@pytest.fixture
+def auth_headers():
+    """Headers with admin token for authenticated requests."""
+    token = create_test_token(Role.ADMIN)
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def pilot_headers():
+    """Headers with pilot token for authenticated requests."""
+    token = create_test_token(Role.PILOT)
+    return {"Authorization": f"Bearer {token}"}
 
 
 class TestHealthEndpoints:
@@ -62,65 +89,65 @@ class TestHealthEndpoints:
 class TestCommandEndpoints:
     """Test command endpoints return proper errors when no MAVLink connection."""
 
-    def test_arm_no_connection(self, client):
+    def test_arm_no_connection(self, client, pilot_headers):
         """POST /cmd/arm should fail gracefully without MAVLink."""
-        response = client.post("/cmd/arm")
+        response = client.post("/cmd/arm", headers=pilot_headers)
         assert response.status_code == 200  # Returns error in body, not HTTP error
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_disarm_no_connection(self, client):
+    def test_disarm_no_connection(self, client, pilot_headers):
         """POST /cmd/disarm should fail gracefully without MAVLink."""
-        response = client.post("/cmd/disarm")
+        response = client.post("/cmd/disarm", headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_takeoff_no_connection(self, client):
+    def test_takeoff_no_connection(self, client, pilot_headers):
         """POST /cmd/takeoff should fail gracefully without MAVLink."""
-        response = client.post("/cmd/takeoff", json={"alt": 10.0})
+        response = client.post("/cmd/takeoff", json={"alt": 10.0}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_land_no_connection(self, client):
+    def test_land_no_connection(self, client, pilot_headers):
         """POST /cmd/land should fail gracefully without MAVLink."""
-        response = client.post("/cmd/land")
+        response = client.post("/cmd/land", headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_rtl_no_connection(self, client):
+    def test_rtl_no_connection(self, client, pilot_headers):
         """POST /cmd/rtl should fail gracefully without MAVLink."""
-        response = client.post("/cmd/rtl")
+        response = client.post("/cmd/rtl", headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_loiter_no_connection(self, client):
+    def test_loiter_no_connection(self, client, pilot_headers):
         """POST /cmd/loiter should fail gracefully without MAVLink."""
-        response = client.post("/cmd/loiter", json={"time": 30, "alt": 50})
+        response = client.post("/cmd/loiter", json={"time": 30, "alt": 50}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_guided_goto_no_connection(self, client):
+    def test_guided_goto_no_connection(self, client, pilot_headers):
         """POST /cmd/guided_goto should fail gracefully without MAVLink."""
-        response = client.post("/cmd/guided_goto", json={"lat": 37.7749, "lon": -122.4194, "alt": 100})
+        response = client.post("/cmd/guided_goto", json={"lat": 37.7749, "lon": -122.4194, "alt": 100}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
         assert "No active MAVLink connection" in data["error"]
 
-    def test_set_mode_no_connection(self, client):
+    def test_set_mode_no_connection(self, client, pilot_headers):
         """POST /cmd/set_mode should fail gracefully without MAVLink."""
-        response = client.post("/cmd/set_mode", json={"mode": "GUIDED"})
+        response = client.post("/cmd/set_mode", json={"mode": "GUIDED"}, headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert data["result"] == "error"
