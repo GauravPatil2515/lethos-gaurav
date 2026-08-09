@@ -227,22 +227,22 @@ class TestVideoEndpoints:
 class TestLogEndpoints:
     """Test flight log endpoints."""
 
-    def test_list_logs(self, client):
+    def test_list_logs(self, client, pilot_headers):
         """GET /logs should return list of log files."""
-        response = client.get("/logs")
+        response = client.get("/logs", headers=pilot_headers)
         assert response.status_code == 200
         data = response.json()
         assert "logs" in data
         assert isinstance(data["logs"], list)
 
-    def test_download_nonexistent_log(self, client):
+    def test_download_nonexistent_log(self, client, pilot_headers):
         """GET /logs/{name} should return 404 for nonexistent file."""
-        response = client.get("/logs/nonexistent.tlog")
+        response = client.get("/logs/nonexistent.tlog", headers=pilot_headers)
         assert response.status_code == 404
 
-    def test_delete_nonexistent_log(self, client):
+    def test_delete_nonexistent_log(self, client, pilot_headers):
         """DELETE /logs/{name} should return 404 for nonexistent file."""
-        response = client.delete("/logs/nonexistent.tlog")
+        response = client.delete("/logs/nonexistent.tlog", headers=pilot_headers)
         assert response.status_code == 404
 
 

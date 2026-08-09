@@ -92,7 +92,7 @@ ROLE_PERMISSIONS: dict[Role, set[Permission]] = {
         Permission.CONNECTION_CONNECT, Permission.CONNECTION_SCAN,
         Permission.CONNECTION_VEHICLE_SELECT,
         Permission.VIDEO_CONFIG_GET, Permission.VIDEO_CONFIG_SET, Permission.VIDEO_FEED,
-        Permission.LOGS_LIST, Permission.LOGS_DOWNLOAD, Permission.LOGS_ANALYZE,
+        Permission.LOGS_LIST, Permission.LOGS_DOWNLOAD, Permission.LOGS_DELETE, Permission.LOGS_ANALYZE,
         Permission.SYSTEM_HEALTH, Permission.SYSTEM_STATE, Permission.SYSTEM_TELEMETRY_WS,
     },
     Role.MISSION_PLANNER: {
